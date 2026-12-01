@@ -71,6 +71,16 @@ function isBlockedIpv6(words: number[]): boolean {
 	return false;
 }
 
+/** Validate a literal IPv4 or IPv6 address (e.g., from DNS resolution) against private/reserved ranges. */
+export function isPublicIpAddress(address: string): boolean {
+	const cleaned = address.replace(/^\[|\]$/g, "").toLowerCase();
+	const ipv4 = parseIpv4(cleaned);
+	if (ipv4) return !isBlockedIpv4(ipv4);
+	const ipv6 = parseIpv6(cleaned);
+	if (ipv6) return !isBlockedIpv6(ipv6);
+	return false;
+}
+
 /** Parse one literal public HTTP(S) URL without DNS resolution or network access. */
 export function parsePublicHttpUrl(input: string, maxChars = 2_048): PublicHttpUrl | null {
 	if (!input || input.length > maxChars) return null;

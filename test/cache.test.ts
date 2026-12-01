@@ -13,6 +13,7 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { telegramCodemode } from "../src/agent/extensions/codemode.ts";
 import { buildBotRuntimeTools, type BotRuntimeToolHost } from "../src/agent/runtime-tools.ts";
+import { createOneBotTransport } from "../src/onebot/transport.ts";
 import { createTelegramTransport } from "../src/telegram/transport.ts";
 import { serializeMessageEvents, type MessageRow } from "../src/agent/serialize.ts";
 import { buildSystemPrompt, sha256Short, CACHE_SCHEMA_VERSION, REPLY_RECOVERY_PROMPT } from "../src/agent/prompt.ts";
@@ -28,7 +29,7 @@ import {
 } from "../src/agent/tools.ts";
 process.env.TZ = "Asia/Singapore";
 const GOLDEN = {
-	schemaVersion: 59,
+	schemaVersion: 60,
 	systemZhTemplate: "50ffcdb70e57",
 	systemEnTemplate: "be09421b7655",
 	systemSandboxTemplate: "96efc7945c60",
@@ -114,6 +115,93 @@ test("prompt and native tool protocol hashes are stable", async () => {
 		boundedBatchSerialize: GOLDEN.boundedBatchSerialize,
 	};
 	assert.deepEqual(actual, GOLDEN);
+});
+
+const ONEBOT_GOLDEN = {
+	systemZh: "6e7d447e9022",
+	systemZhObserver: "95bf8bcc9e32",
+	offeredTools: "24cb2e88fd32",
+	observerOfferedTools: "9df601f9f36c",
+};
+
+test("OneBot prompt and offered tool protocol hashes are stable", async () => {
+	const db = schemaDb();
+	try {
+		const allTools = { send: true, search: true, codemode: true, sandbox: false, tasks: false };
+		const activeTransport = createOneBotTransport({
+			db,
+			chatId: 987654321,
+			botId: "100001",
+			botName: "Fixture",
+			groupId: "987654321",
+			wsUrl: "ws://127.0.0.1:3001",
+			dataDir: "/tmp/onebot-fixture",
+			canSend: true,
+		});
+		const observerTransport = createOneBotTransport({
+			db,
+			chatId: 987654321,
+			botId: "100001",
+			botName: "Fixture",
+			groupId: "987654321",
+			wsUrl: "ws://127.0.0.1:3001",
+			dataDir: "/tmp/onebot-fixture",
+			canSend: false,
+		});
+		const snapshotTools = async (transport: typeof activeTransport, canSend: boolean) => {
+			const reg = createRegistry();
+			const { extensions } = await buildBotRuntimeTools({
+				bot: { id: "fixture", tools: { ...allTools, send: canSend, sandbox: true, tasks: true } },
+				transport,
+				box: {},
+				config: { tasks: { workflows: { search: "/fixture" } } },
+			} as unknown as BotRuntimeToolHost);
+			for (const extension of extensions) reg.install(extension);
+			const models = createModels();
+			const faux = fauxProvider({ tokensPerSecond: 100_000 });
+			models.setProvider(faux.provider);
+			const harness = await Harness.open(new MemoryStorage(), { models, registry: reg }, BACKGROUND_CONTEXT);
+			try {
+				const conversation = await harness.root(BACKGROUND_CONTEXT, {
+					agent: { model: { provider: faux.provider.id, modelId: faux.models[0].id } },
+				});
+				const tools = (await conversation.agent(BACKGROUND_CONTEXT)).tools;
+				return { hash: toolProtocolHash(tools), names: tools.map((t) => t.name) };
+			} finally {
+				await harness.close(BACKGROUND_CONTEXT);
+			}
+		};
+		const active = await snapshotTools(activeTransport, true);
+		const observer = await snapshotTools(observerTransport, false);
+		assert.equal(active.names.includes("poke"), true);
+		assert.equal(active.names.includes("read_forward"), true);
+		assert.equal(observer.names.includes("poke"), false);
+		assert.equal(observer.names.includes("send"), false);
+		assert.equal(observer.names.includes("read_forward"), true);
+		const actual = {
+			systemZh: sha256Short(
+				buildSystemPrompt(
+					readFileSync("personas/template.zh.md", "utf8"),
+					allTools,
+					"",
+					activeTransport.capabilities.protocolAddendum,
+				),
+			),
+			systemZhObserver: sha256Short(
+				buildSystemPrompt(
+					readFileSync("personas/template.zh.md", "utf8"),
+					{ ...allTools, send: false },
+					"",
+					observerTransport.capabilities.protocolAddendum,
+				),
+			),
+			offeredTools: active.hash,
+			observerOfferedTools: observer.hash,
+		};
+		assert.deepEqual(actual, ONEBOT_GOLDEN);
+	} finally {
+		db.close();
+	}
 });
 
 test("immutable event serialization grammar is stable", () => {

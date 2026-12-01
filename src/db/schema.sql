@@ -218,3 +218,19 @@ CREATE TABLE IF NOT EXISTS message_chunks (
 	embedding BLOB NOT NULL, -- float32 little-endian, unit length
 	PRIMARY KEY (chat_id, first_id)
 );
+
+-- OneBot v11 archive_id <-> native message_id mapping.
+CREATE TABLE IF NOT EXISTS onebot_message_map (
+	archive_id INTEGER PRIMARY KEY,
+	raw_message_id TEXT NOT NULL UNIQUE,
+	raw_sender_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_onebot_message_map_sender ON onebot_message_map(raw_sender_id);
+
+-- Unacknowledged OneBot routing handoff, committed atomically with canonical ingestion.
+CREATE TABLE IF NOT EXISTS pending_onebot_dispatch (
+	chat_id INTEGER NOT NULL,
+	message_id INTEGER NOT NULL,
+	direct INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (chat_id, message_id)
+);

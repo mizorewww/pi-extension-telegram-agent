@@ -25,6 +25,8 @@ import type { BoxConfig } from "./sandbox/box.ts";
 import type { TasksConfig } from "./tasks/manager.ts";
 import { loadPiModelDefaults, type PiModelDefaults } from "./agent/model-runtime.ts";
 import { DEFAULT_DECIDER_THRESHOLD } from "./agent/decider.ts";
+import { validateOneBotWsUrl } from "./onebot/ws-client.ts";
+import type { TransportPlatform } from "./transport/types.ts";
 
 /** Pi keeps this much room for the next response; compaction_threshold must leave it free. */
 export const MIN_COMPACTION_RESERVE = 16_384;
@@ -46,9 +48,20 @@ const workflowsSchema = unsafe<Record<string, string>>({
 	minProperties: 1,
 });
 export const configSchema = obj({
-	group_peer_id: union([str(), num()]),
+	transport: opt(oneOf(["telegram", "onebot"])),
+	group_peer_id: opt(union([str(), num()])),
 	name: opt(str()),
-	token_env: text,
+	token_env: opt(text),
+	onebot: opt(
+		obj({
+			ws_url: text,
+			bot_id: union([str({ pattern: "^\\d+$" }), int({ minimum: 1 })]),
+			group_id: union([str({ pattern: "^\\d+$" }), int({ minimum: 1 })]),
+			access_token_env: opt(text),
+			allow_remote: opt(bool()),
+			sticker_dir: opt(text),
+		}),
+	),
 	persona_path: text,
 	timezone: opt(text),
 	provider: opt(text),
@@ -163,15 +176,26 @@ export interface RetentionConfig {
 	messageEventDays: number;
 }
 
+export interface OneBotConfig {
+	wsUrl: string;
+	botId: string;
+	groupId: string;
+	accessToken: string;
+	allowRemote: boolean;
+	stickerDir: string | null;
+}
+
 export interface AppConfig {
+	transport: TransportPlatform;
 	configDir: string;
 	dataDir: string;
 	dbPath: string;
 	timezone: string;
 	groupPeerId: number;
-	/** `-100<groupPeerId>`: the one chat id ingestion accepts and every send targets. */
+	/** Telegram: `-100<groupPeerId>`; OneBot: numeric group_id. */
 	groupChatId: number;
 	bot: BotConfig;
+	onebot: OneBotConfig | null;
 	semantic: SemanticConfig | null;
 	tinyfishApiKey: string;
 	contextWindow: number;
@@ -276,7 +300,28 @@ function validate(
 	identityOnly: boolean,
 ): string[] {
 	const errors: string[] = [];
-	if (!identityOnly && !env[raw.token_env]) errors.push(`[config] token_env: missing env key ${raw.token_env}`);
+	const transport = raw.transport ?? "telegram";
+	if (transport === "telegram") {
+		if (!raw.token_env) errors.push("[config] token_env: required for telegram transport");
+		else if (!identityOnly && !env[raw.token_env]) errors.push(`[config] token_env: missing env key ${raw.token_env}`);
+	} else if (!raw.onebot) {
+		errors.push("[config] onebot: required when transport is 'onebot'");
+	} else {
+		try {
+			validateOneBotWsUrl(raw.onebot.ws_url, raw.onebot.allow_remote === true);
+		} catch (error) {
+			errors.push(`[config] onebot.ws_url: ${error instanceof Error ? error.message : String(error)}`);
+		}
+		if (!identityOnly && raw.onebot.access_token_env && !env[raw.onebot.access_token_env]) {
+			errors.push(`[config] onebot.access_token_env: missing env key ${raw.onebot.access_token_env}`);
+		}
+		if (raw.onebot.sticker_dir) {
+			const dir = resolvePath(rootDir, raw.onebot.sticker_dir);
+			if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+				errors.push("[config] onebot.sticker_dir: must be an existing directory");
+			}
+		}
+	}
 	if (raw.timezone !== undefined && !validTimeZone(raw.timezone.trim()))
 		errors.push("[config] timezone: must be a valid IANA time zone (e.g. Asia/Singapore or UTC)");
 	const persona = resolvePath(rootDir, raw.persona_path);
@@ -340,21 +385,42 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 	if (!identityOnly && !model)
 		errors.push(`[config] provider "${provider}" has no model; select both in config or Pi /model`);
 
+	const transport: TransportPlatform = raw.transport ?? "telegram";
 	const contextWindow = raw.context_window ?? 65_536;
 	const maxThreshold = contextWindow - MIN_COMPACTION_RESERVE;
 	const media = raw.media ?? {};
 	const mediaMode = media.mode ?? "off";
-	const groupPeerId = normalizePeerId(String(raw.group_peer_id ?? ""));
-	if (!Number.isFinite(groupPeerId)) errors.push("[config] group_peer_id: required (bare positive peer id)");
+	const onebot: OneBotConfig | null =
+		transport === "onebot" && raw.onebot
+			? {
+					wsUrl: raw.onebot.ws_url.trim(),
+					botId: String(raw.onebot.bot_id),
+					groupId: String(raw.onebot.group_id),
+					accessToken: identityOnly || !raw.onebot.access_token_env ? "" : (env[raw.onebot.access_token_env] ?? ""),
+					allowRemote: raw.onebot.allow_remote === true,
+					stickerDir: raw.onebot.sticker_dir ? resolvePath(rootDir, raw.onebot.sticker_dir) : null,
+				}
+			: null;
+	const groupPeerId =
+		transport === "onebot" && onebot ? Number(onebot.groupId) : normalizePeerId(String(raw.group_peer_id ?? ""));
+	if (!Number.isFinite(groupPeerId)) {
+		errors.push(
+			transport === "onebot"
+				? "[config] onebot.group_id: required positive integer"
+				: "[config] group_peer_id: required (bare positive peer id)",
+		);
+	}
 	const compactionThreshold = raw.compaction_threshold ?? Math.floor(contextWindow / 2);
 	if (compactionThreshold > maxThreshold)
 		errors.push(
 			`[config] compaction_threshold ${compactionThreshold}: effective trigger is capped at ${maxThreshold} (context_window ${contextWindow} minus ${MIN_COMPACTION_RESERVE} reserve); use a value <= ${maxThreshold}`,
 		);
 	const tools = raw.tools ?? {};
+	const stickerSets =
+		raw.sticker_sets && raw.sticker_sets.length > 0 ? [...raw.sticker_sets] : onebot?.stickerDir ? ["local"] : [];
 	const bot: BotConfig = {
 		name: trim(raw.name) || "bot",
-		token: identityOnly ? "" : (env[raw.token_env] ?? ""),
+		token: identityOnly || !raw.token_env ? "" : (env[raw.token_env] ?? ""),
 		personaPath: resolvePath(rootDir, raw.persona_path),
 		cooldownMs: raw.cooldown_ms ?? 2000,
 		decider: raw.decider
@@ -380,7 +446,7 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 			sandbox: tools.sandbox === true,
 			tasks: tools.tasks === true,
 		},
-		stickerSets: [...(raw.sticker_sets ?? [])],
+		stickerSets,
 	};
 	const semantic: SemanticConfig | null = raw.semantic
 		? {
@@ -396,13 +462,15 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 
 	const dataDir = resolve(options.stateDir ?? stateDirectory());
 	return {
+		transport,
 		configDir: rootDir,
 		dataDir,
 		dbPath: join(dataDir, "agent.db"),
 		timezone,
 		groupPeerId,
-		groupChatId: Number(`-100${groupPeerId}`),
+		groupChatId: transport === "onebot" ? groupPeerId : Number(`-100${groupPeerId}`),
 		bot,
+		onebot,
 		semantic,
 		tinyfishApiKey,
 		contextWindow,

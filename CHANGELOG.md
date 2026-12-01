@@ -1,3 +1,8 @@
+# Unreleased
+
+- 抽取最小 `TransportAdapter` 传输边界并新增 OneBot v11 群聊适配器（`transport: "onebot"`，支持原生 Node 24 WebSocket、CQ 码/段数组入站归一化、SSRF/DNS 绑定媒体下载、本地 `sticker_dir` 目录同步与 `read_forward`/`poke` 工具扩展）。cache schema 升到 60，升级后开启新会话。
+- 归档数据库 `src/db/schema.sql` 新增 `onebot_message_map`（档案 ID 与 OneBot 原生消息 ID 映射）与 `pending_onebot_dispatch`（入站与路由原子落盘待派发表）。
+
 # v1.2.0
 
 这是一次不兼容配置升级：全面升级 Pi 至 1.7.0，并将语义检索、接话判断与运行环境配置统一拉回通用抽象。
