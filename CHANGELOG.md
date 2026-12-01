@@ -1,3 +1,13 @@
+# v1.2.0
+
+这是一次不兼容配置升级：全面升级 Pi 至 1.7.0，并将语义检索、接话判断与运行环境配置统一拉回通用抽象。
+
+- 升级 `@earendil-works/*` 全家桶至 1.7.0（含 `pi-env` 1.7.0，默认沙箱镜像升至 `tg-box:5`）。cache schema 升到 59，升级后开启新会话。
+- 语义检索配置从布尔开关 `tools.semantic` 改为顶层 `semantic: { model, dimensions?, query_prefix? }`（需开启 `tools.codemode`），动态复用任意已认证 Pi provider 的 `/embeddings` 接口与自定义 `baseUrl`/请求头，移除源码硬编码的 OpenRouter / Qwen3 常量；同时修复 UTF-16 孤立代理项截断导致的 HTTP 400 索引阻塞与 `tg_messages` 语义输出 schema 漏声明 `in_rows` 的问题。
+- 接话判断统一使用 Pi 1.7.0 原生 `classifier`（如 `openrouter/google/gemini-decision-1`、`openrouter/~perplexity/pplx-decider-latest`），支持图片输入的分类器自动传入近期媒体，移除直连 Google Decisions 代码与 `.env` 的 `gemini_api_key`；未配置判断模型或判断异常时对其他 bot 消息采取默认拒绝，防止互聊死循环。
+- 新增可选 `timezone`（IANA 时区）与 `sandbox.name` 配置，移除服务单元与容器镜像硬编码的 `TZ=Asia/Singapore`；工作区容器按镜像 ID 与隔离参数标签自动重建，rootless Docker 默认关闭宿主机回环映射（`10.0.2.2`）。
+- 统一启动与安装预检（覆盖主模型、`compaction_model` 窗口、判断分类器与语义检索认证），净化 `compaction_model` 与视觉描述的思考档位/输出上限，绑定状态目录 `group_chat_id`，补充归档与过期清理复合索引，支持 `/task cancel jN` 取消后台脚本，并修正增量 token 反代下的 `/status` 校准。
+
 # v1.1.14
 
 - 群历史语义搜索改用 OpenRouter `qwen/qwen3-embedding-8b`（768 维，Matryoshka 截断），凭证取自 Pi 的 `openrouter` 认证，不再需要 `.env` 的 `gemini_api_key`；未认证时启动失败。升级后旧的 `gemini-embedding-2` 向量会被丢弃并自动重建索引（约 1.6 万段，成本约 $0.1），重建期间语义检索只覆盖已完成的部分。
