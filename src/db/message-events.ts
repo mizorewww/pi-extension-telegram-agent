@@ -78,29 +78,51 @@ export function listRecentMessageEvents(
 	return rows.reverse().map(decodeEvent);
 }
 
-/** Append immutable provider deltas for every canonical message that references this media. */
-export function appendMediaUpdateEvents(db: Database, fileUniqueId: string, text: string): number {
+/** Append immutable provider deltas for canonical messages that reference this media. */
+export function appendMediaUpdateEvents(
+	db: Database,
+	fileUniqueId: string,
+	text: string,
+	target?: { chatId: number; messageId: number },
+): number {
 	const normalized = text.trim();
 	if (!normalized) return 0;
-	const revisionHex = createHash("sha256").update(normalized).digest("hex").slice(0, 12);
+	const revisionHex = createHash("sha256").update(`${fileUniqueId}\0${normalized}`).digest("hex").slice(0, 12);
+	const revision = Number.parseInt(revisionHex, 16);
+	const now = Math.floor(Date.now() / 1000);
+	if (target) {
+		const result = db
+			.prepare(`
+			INSERT OR IGNORE INTO message_events
+				(event_key, chat_id, message_id, revision, kind, event_date, payload_json)
+			SELECT 'media:' || chat_id || ':' || message_id || ':' || COALESCE(edit_date, 0) || ':' || ?,
+				chat_id, message_id, ?, 'media_update', MAX(date, COALESCE(edit_date, 0), ?),
+				json_object('file_unique_id', ?, 'media_kind', COALESCE(json_extract(media, '$.kind'), 'media'), 'text', ?)
+			FROM messages
+			WHERE chat_id = ? AND message_id = ?
+				AND media IS NOT NULL AND CAST(json_extract(media, '$.file_unique_id') AS TEXT) = ?
+		`)
+			.run(revisionHex, revision, now, fileUniqueId, normalized, target.chatId, target.messageId, fileUniqueId);
+		return Number(result.changes);
+	}
 	const result = db
 		.prepare(`
 		INSERT OR IGNORE INTO message_events
 			(event_key, chat_id, message_id, revision, kind, event_date, payload_json)
-		SELECT 'media:' || chat_id || ':' || message_id || ':' || ?,
-			chat_id, message_id, ?, 'media_update', MAX(date, ?),
+		SELECT 'media:' || chat_id || ':' || message_id || ':' || COALESCE(edit_date, 0) || ':' || ?,
+			chat_id, message_id, ?, 'media_update', MAX(date, COALESCE(edit_date, 0), ?),
 			json_object('file_unique_id', ?, 'media_kind', COALESCE(json_extract(media, '$.kind'), 'media'), 'text', ?)
 		FROM messages
 		WHERE media IS NOT NULL AND CAST(json_extract(media, '$.file_unique_id') AS TEXT) = ?
+			AND COALESCE(
+				(SELECT json_array(json_extract(payload_json, '$.file_unique_id'), json_extract(payload_json, '$.text'))
+				 FROM message_events e
+				 WHERE e.chat_id = messages.chat_id AND e.message_id = messages.message_id AND e.kind = 'media_update'
+				 ORDER BY e.ingest_seq DESC LIMIT 1),
+				''
+			) != json_array(?, ?)
 	`)
-		.run(
-			revisionHex,
-			Number.parseInt(revisionHex, 16),
-			Math.floor(Date.now() / 1000),
-			fileUniqueId,
-			normalized,
-			fileUniqueId,
-		);
+		.run(revisionHex, revision, now, fileUniqueId, normalized, fileUniqueId, fileUniqueId, normalized);
 	return Number(result.changes);
 }
 

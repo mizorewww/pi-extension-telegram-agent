@@ -14,6 +14,7 @@ import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { telegramCodemode } from "../src/agent/extensions/codemode.ts";
 import { buildBotRuntimeTools, type BotRuntimeToolHost } from "../src/agent/runtime-tools.ts";
 import { serializeMessageEvents, type MessageRow } from "../src/agent/serialize.ts";
+import { ingestUpdate } from "../src/telegram/ingest.ts";
 import { buildSystemPrompt, sha256Short, CACHE_SCHEMA_VERSION, REPLY_RECOVERY_PROMPT } from "../src/agent/prompt.ts";
 import {
 	CODEMODE_TOOL_DEFS,
@@ -27,10 +28,10 @@ import {
 } from "../src/agent/tools.ts";
 process.env.TZ = "Asia/Singapore";
 const GOLDEN = {
-	schemaVersion: 59,
-	systemZhTemplate: "50ffcdb70e57",
-	systemEnTemplate: "be09421b7655",
-	systemSandboxTemplate: "96efc7945c60",
+	schemaVersion: 60,
+	systemZhTemplate: "2bbcd1d051ce",
+	systemEnTemplate: "438b3609a2bb",
+	systemSandboxTemplate: "a1d4dc22179c",
 	tools: "02ab5d272e8f",
 	codemodeTools: "1c81904886d7",
 	sendWithFiles: "86842ebf2fdb",
@@ -42,7 +43,7 @@ const GOLDEN = {
 	fixedOfferedTools: "6debf298f680",
 	fixedCodemodeSection: "c00d71c8c0f1",
 	replyRecovery: "4fc7e277e338",
-	eventSerialize: "a05c0584eb08",
+	eventSerialize: "949376ef27b6",
 	boundedBatchSerialize: "0311b765bbce",
 };
 const CHAT_ID = -1004402809405;
@@ -145,7 +146,16 @@ test("immutable event serialization grammar is stable", () => {
 		payload: unknown,
 		messageId = 200,
 	) => ({ ingestSeq, chatId: CHAT_ID, messageId, revision, kind, eventDate, payload }) as never;
-	const out = serializeMessageEvents(schemaDb(), [
+	const db = schemaDb();
+	db.prepare("INSERT INTO messages(chat_id,message_id,date,sender_id,display_name,username) VALUES(?,?,?,?,?,?)").run(
+		row.chat_id,
+		row.message_id,
+		row.date,
+		row.sender_id,
+		row.display_name,
+		row.username,
+	);
+	const out = serializeMessageEvents(db, [
 		event(1, "message", 0, row.date, row),
 		event(2, "edit", 1754612400, 1754612400, { ...row, text: "edited", edit_date: 1754612400 }),
 		event(3, "metadata", 1, 1754612401, {
@@ -164,7 +174,27 @@ test("immutable event serialization grammar is stable", () => {
 		}),
 		event(4, "media_update", 2, 1754612402, { file_unique_id: "u", media_kind: "photo", text: "a cat" }),
 	]);
+	assert.ok(out.includes("[media_update #200] Alice (@alice) [图片: a cat]"));
 	assert.equal(sha256Short(out), GOLDEN.eventSerialize);
+	// Missing originating row falls back cleanly without breaking media_update rendering.
+	const missingSender = serializeMessageEvents(schemaDb(), [
+		event(4, "media_update", 2, 1754612402, { file_unique_id: "u", media_kind: "photo", text: "a cat" }),
+	]);
+	assert.equal(missingSender, "[media_update #200] [图片: a cat]");
+	// Media placeholders precede captions so truncation never strips the attachment marker.
+	for (const [kind, placeholder] of [
+		["photo", "[图片]"],
+		["sticker", "[sticker 😺]"],
+		["video", "[video]"],
+	]) {
+		const legacy = { ...row, text: "", caption: "", media: JSON.stringify({ kind, sticker_emoji: "😺" }) };
+		assert.ok(serializeMessageEvents(db, [event(1, "message", 0, row.date, legacy)]).endsWith(`: ${placeholder}`));
+		const captioned = { ...legacy, caption: "caption ".repeat(100) };
+		assert.ok(
+			serializeMessageEvents(db, [event(1, "message", 0, row.date, captioned)], 90).includes(`${placeholder} caption`),
+		);
+	}
+	db.close();
 	const bounded = serializeMessageEvents(
 		schemaDb(),
 		[
@@ -230,4 +260,134 @@ test("sticker projection preserves prefixes and native stored messages", () => {
 		entries.flatMap((entry) => entry.model ?? []),
 		[first, second],
 	);
+});
+
+test("edited messages sync updated media and append cached media_update deltas", () => {
+	const db = schemaDb();
+	try {
+		db.prepare("INSERT INTO media (file_unique_id, kind, vision) VALUES (?, 'photo', ?)").run(
+			"u_a",
+			JSON.stringify({ text: "same description" }),
+		);
+		db.prepare("INSERT INTO media (file_unique_id, kind, vision) VALUES (?, 'photo', ?)").run(
+			"u_b",
+			JSON.stringify({ text: "same description" }),
+		);
+		const inserted = ingestUpdate(
+			db,
+			{
+				update_id: 1,
+				message: {
+					message_id: 300,
+					date: 1754612345,
+					chat: { id: CHAT_ID, type: "supergroup" },
+					from: { id: 111, is_bot: false, first_name: "Alice", username: "alice" },
+					photo: [{ file_id: "f_a1", file_unique_id: "u_a", width: 100, height: 100 }],
+					caption: "first photo",
+				},
+			},
+			CHAT_ID,
+		);
+		assert.equal(inserted.kind, "inserted");
+
+		// A -> B with identical vision text must still emit a media_update for B.
+		const editedToB = ingestUpdate(
+			db,
+			{
+				update_id: 2,
+				edited_message: {
+					message_id: 300,
+					date: 1754612345,
+					edit_date: 1754612400,
+					chat: { id: CHAT_ID, type: "supergroup" },
+					from: { id: 111, is_bot: false, first_name: "Alice", username: "alice" },
+					photo: [{ file_id: "f_b", file_unique_id: "u_b", width: 200, height: 200 }],
+					caption: "second photo",
+				},
+			},
+			CHAT_ID,
+		);
+		assert.equal(editedToB.kind, "edited");
+
+		// B -> A replacement back to original attachment must emit a new media_update at the new edit revision.
+		const editedBackToA = ingestUpdate(
+			db,
+			{
+				update_id: 3,
+				edited_message: {
+					message_id: 300,
+					date: 1754612345,
+					edit_date: 1754612410,
+					chat: { id: CHAT_ID, type: "supergroup" },
+					from: { id: 111, is_bot: false, first_name: "Alice", username: "alice" },
+					photo: [{ file_id: "f_a2", file_unique_id: "u_a", width: 100, height: 100 }],
+					caption: "restored photo",
+				},
+			},
+			CHAT_ID,
+		);
+		assert.equal(editedBackToA.kind, "edited");
+
+		// Duplicate delivery of the same edit revision stays idempotent.
+		const dupEdit = ingestUpdate(
+			db,
+			{
+				update_id: 4,
+				edited_message: {
+					message_id: 300,
+					date: 1754612345,
+					edit_date: 1754612410,
+					chat: { id: CHAT_ID, type: "supergroup" },
+					from: { id: 111, is_bot: false, first_name: "Alice", username: "alice" },
+					photo: [{ file_id: "f_a2", file_unique_id: "u_a", width: 100, height: 100 }],
+					caption: "restored photo",
+				},
+			},
+			CHAT_ID,
+		);
+		assert.equal(dupEdit.kind, "duplicate");
+
+		const stored = db
+			.prepare(
+				"SELECT json_extract(media, '$.file_unique_id') AS uid FROM messages WHERE chat_id = ? AND message_id = ?",
+			)
+			.get(CHAT_ID, 300) as { uid: string };
+		assert.equal(stored.uid, "u_a");
+
+		const mediaEvents = db
+			.prepare(
+				"SELECT payload_json FROM message_events WHERE chat_id = ? AND message_id = ? AND kind = 'media_update' ORDER BY ingest_seq",
+			)
+			.all(CHAT_ID, 300) as { payload_json: string }[];
+		assert.deepEqual(
+			mediaEvents.map((e) => JSON.parse(e.payload_json).file_unique_id),
+			["u_a", "u_b", "u_a"],
+		);
+
+		// Editing text/caption without a media field preserves the stored media column via COALESCE.
+		const editedTextOnly = ingestUpdate(
+			db,
+			{
+				update_id: 5,
+				edited_message: {
+					message_id: 300,
+					date: 1754612345,
+					edit_date: 1754612420,
+					chat: { id: CHAT_ID, type: "supergroup" },
+					from: { id: 111, is_bot: false, first_name: "Alice", username: "alice" },
+					caption: "caption tweak",
+				},
+			},
+			CHAT_ID,
+		);
+		assert.equal(editedTextOnly.kind, "edited");
+		const preserved = db
+			.prepare(
+				"SELECT json_extract(media, '$.file_unique_id') AS uid FROM messages WHERE chat_id = ? AND message_id = ?",
+			)
+			.get(CHAT_ID, 300) as { uid: string };
+		assert.equal(preserved.uid, "u_a");
+	} finally {
+		db.close();
+	}
 });

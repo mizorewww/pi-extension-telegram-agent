@@ -102,21 +102,23 @@ function insertMessage(db: Database, m: CanonicalMessage): IngestResult {
 		}
 		return { kind: "duplicate", chatId: m.chat_id, messageId: m.message_id };
 	}
-	if (m.media) {
-		// A description persisted for this shared media identity joins the new message as a
-		// media_update delta.
-		const cached = db
-			.prepare("SELECT json_extract(vision, '$.text') AS text FROM media WHERE file_unique_id = ?")
-			.get(m.media.file_unique_id) as { text: string | null } | null;
-		if (cached?.text) appendMediaUpdateEvents(db, m.media.file_unique_id, cached.text);
-	}
+	if (m.media) appendCachedMediaUpdate(db, m.media.file_unique_id, m.chat_id, m.message_id);
 	return { kind: "inserted", chatId: m.chat_id, messageId: m.message_id };
+}
+
+function appendCachedMediaUpdate(db: Database, fileUniqueId: string, chatId: number, messageId: number): void {
+	// A description persisted for this shared media identity joins the message as a
+	// media_update delta.
+	const cached = db
+		.prepare("SELECT json_extract(vision, '$.text') AS text FROM media WHERE file_unique_id = ?")
+		.get(fileUniqueId) as { text: string | null } | null;
+	if (cached?.text) appendMediaUpdateEvents(db, fileUniqueId, cached.text, { chatId, messageId });
 }
 
 function editMessage(db: Database, m: CanonicalMessage): IngestResult {
 	const existing = db
 		.prepare(
-			"SELECT text, caption, entities, rich_message, date, edit_date FROM messages WHERE chat_id = ? AND message_id = ?",
+			"SELECT text, caption, entities, rich_message, date, edit_date, json_extract(media, '$.file_unique_id') AS media_id FROM messages WHERE chat_id = ? AND message_id = ?",
 		)
 		.get(m.chat_id, m.message_id) as {
 		text: string | null;
@@ -125,6 +127,7 @@ function editMessage(db: Database, m: CanonicalMessage): IngestResult {
 		rich_message: string | null;
 		date: number;
 		edit_date: number | null;
+		media_id: string | null;
 	} | null;
 	if (!existing) {
 		// edit arrived for a message we never saw (started mid-history): store as new
@@ -137,7 +140,7 @@ function editMessage(db: Database, m: CanonicalMessage): IngestResult {
 	// version uses the message date, an edited version its edit_date. Keying by the incoming
 	// edit's time would collide with the previous revision on the second edit and silently
 	// drop it (INSERT OR IGNORE).
-	// NOTE: the media column is not updated on edit (editMessageMedia is not handled);
+	// The canonical media column follows the edit when media is present; earlier event payloads retain their original media.
 	// media identity/file_id mappings from edits are still tracked via recordMedia in ingestUpdate.
 	db.prepare(
 		"INSERT OR IGNORE INTO message_revisions (chat_id, message_id, edit_date, text, caption, entities, rich_message) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -151,7 +154,7 @@ function editMessage(db: Database, m: CanonicalMessage): IngestResult {
 		existing.rich_message,
 	);
 	db.prepare(
-		"UPDATE messages SET text = ?, caption = ?, entities = ?, rich_message = ?, reply_to_sender_id = COALESCE(?, reply_to_sender_id), reply_snapshot = COALESCE(reply_snapshot, ?), edit_date = ? WHERE chat_id = ? AND message_id = ?",
+		"UPDATE messages SET text = ?, caption = ?, entities = ?, rich_message = ?, reply_to_sender_id = COALESCE(?, reply_to_sender_id), reply_snapshot = COALESCE(reply_snapshot, ?), edit_date = ?, media = COALESCE(?, media) WHERE chat_id = ? AND message_id = ?",
 	).run(
 		m.text,
 		m.caption,
@@ -160,9 +163,12 @@ function editMessage(db: Database, m: CanonicalMessage): IngestResult {
 		m.reply_to_sender_id,
 		m.reply_snapshot ? JSON.stringify(m.reply_snapshot) : null,
 		m.edit_date,
+		m.media ? JSON.stringify(m.media) : null,
 		m.chat_id,
 		m.message_id,
 	);
+	if (m.media && m.media.file_unique_id !== existing.media_id)
+		appendCachedMediaUpdate(db, m.media.file_unique_id, m.chat_id, m.message_id);
 	return { kind: "edited", chatId: m.chat_id, messageId: m.message_id };
 }
 

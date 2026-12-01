@@ -1,4 +1,4 @@
-// Serialize immutable Telegram events into the fixed LLM grammar (schema v8).
+// Serialize immutable Telegram events into the fixed LLM grammar (schema v9).
 // Grammar stability is a cache invariant: never change existing output shape.
 //
 // Media renders as a text placeholder (`[图片]` / `[sticker 😄]` / `[video]` ...); set names never
@@ -9,7 +9,7 @@ import type { DatabaseSync as Database } from "node:sqlite";
 import type { MediaUpdatePayload, MessageEvent, NotePayload } from "../db/message-events.ts";
 import type { ReplySnapshot } from "../telegram/normalize.ts";
 
-export const TELEGRAM_SERIALIZER_VERSION = 8;
+export const TELEGRAM_SERIALIZER_VERSION = 9;
 
 export const TRUNCATED = "\n[truncated]";
 export function boundedText(text: string, limit: number): string {
@@ -113,6 +113,12 @@ function mediaPlaceholder(mediaJson: string): string {
 	return `[${[media.kind, ...details].join(" ")}]`;
 }
 
+function messageBody(row: MessageRow): string {
+	const text = row.text || row.caption || "";
+	// Keep the attachment visible even when a long caption is truncated or a legacy row has text="".
+	return row.media ? [mediaPlaceholder(row.media), text].filter(Boolean).join(" ") : text;
+}
+
 function fmtTime(dateSec: number): string {
 	const d = new Date(dateSec * 1000);
 	const p = (n: number) => String(n).padStart(2, "0");
@@ -152,9 +158,9 @@ function renderReply(db: Database, m: MessageRow, visible: ReadonlySet<number>, 
 			const parent = replySnapshot(db, m);
 			if (parent) {
 				line += ` ${parent.username ? `@${parent.username}` : (parent.display_name ?? "?")}`;
-				if (parent.text)
+				if (parent.media) line += ` ${mediaPlaceholder(JSON.stringify(parent.media))}`;
+				if (parent.text?.trim())
 					line += ` "${bounded(parent.text.replace(/\s+/g, " ").trim(), Math.max(0, limit - line.length - 3))}"`;
-				else if (parent.media) line += ` ${mediaPlaceholder(JSON.stringify(parent.media))}`;
 			} else line += ` (原消息不可见)`;
 		}
 	}
@@ -173,8 +179,7 @@ export function renderMessageLine(
 	limit = Infinity,
 ): string {
 	const header = `[${fmtTime(m.date)}] #${m.message_id} ${senderLabel(db, m)}`;
-	let body = m.text ?? m.caption ?? (m.media ? mediaPlaceholder(m.media) : "");
-	if (m.media && (m.text || m.caption)) body += ` ${mediaPlaceholder(m.media)}`;
+	let body = messageBody(m);
 	if (m.edit_date) body += `${body ? " " : ""}(edited)`;
 	const anchor = m.reply_to_message_id == null ? "" : ` ↪ #${m.reply_to_message_id}`;
 	// A long quoted parent must never displace the question that actually triggered this turn.
@@ -217,9 +222,15 @@ export function serializeMessageSegments(
 			const payload = event.payload as MediaUpdatePayload;
 			const label =
 				payload.media_kind === "photo" ? "图片" : payload.media_kind === "sticker" ? "sticker" : payload.media_kind;
+			const source = db
+				.prepare(
+					"SELECT chat_id, sender_id, display_name, username, sender_tag, is_bot FROM messages WHERE chat_id = ? AND message_id = ?",
+				)
+				.get(event.chatId, event.messageId) as unknown as MessageRow | undefined;
+			const sender = source ? `${senderLabel(db, source)} ` : "";
 			segments.push({
 				event,
-				text: bounded(`[media_update #${event.messageId}] [${label}: ${payload.text}]`, maxMessageChars),
+				text: bounded(`[media_update #${event.messageId}] ${sender}[${label}: ${payload.text}]`, maxMessageChars),
 			});
 			continue;
 		}
@@ -227,10 +238,7 @@ export function serializeMessageSegments(
 		if (event.kind === "edit") {
 			const header = `[message_edit #${event.messageId}]`;
 			const anchor = row.reply_to_message_id == null ? "" : ` ↪ #${row.reply_to_message_id}`;
-			const body = bounded(
-				row.text ?? row.caption ?? "",
-				Math.max(0, maxMessageChars - header.length - anchor.length - 3),
-			);
+			const body = bounded(messageBody(row), Math.max(0, maxMessageChars - header.length - anchor.length - 3));
 			const reply = renderReply(db, row, visible, Math.max(0, maxMessageChars - header.length - body.length - 3));
 			segments.push({
 				event,

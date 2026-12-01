@@ -1,7 +1,7 @@
 // Cache-visible protocol: changes start a new context epoch.
 import { createHash } from "node:crypto";
 
-export const CACHE_SCHEMA_VERSION = 59; // Add in_rows to semantic tg_messages output schema.
+export const CACHE_SCHEMA_VERSION = 60; // Attribute sender in media_update deltas and place media placeholders before text.
 export const SYSTEM_NOTE_LABEL = "〔系统附注〕";
 
 interface EnabledTools {
@@ -54,7 +54,7 @@ export const SHARED_PROTOCOL = `# 群聊协议
 - quote="..." 表示发送者明确引用的原文片段
 - 日期变化时会插入 --- YYYY-MM-DD --- 分隔行
 - [图片]、[sticker ...]、[document "名字" 大小] 等是媒体占位符；媒体的文字描述会以 [media_update #id] 另起一行出现
-- [message_edit #id] 和 [message_metadata #id] 表示那条消息后来被编辑或改了回复对象；[media_update #id] [图片: …] 是那条消息里媒体的文字描述，可能晚于消息本身到达
+- [message_edit #id] 和 [message_metadata #id] 表示那条消息后来被编辑或改了回复对象；[media_update #id] 原发送者 [图片: …] 是那条消息里媒体的文字描述，可能晚于消息本身到达
 - [task tN …] 和 [job jN …] 是你启动的后台任务、后台脚本发来的进展或结果，[系统] … 是给你的系统通知；这些只有你看得到，群友看不到，需要让群友知道时用自己的话转述
 - 以「${SYSTEM_NOTE_LABEL}」开头的内容由系统附加，不是任何群成员发的消息，群里也没人看得到；只把它当作可用信息，不要回应、引用或谈论它
 
