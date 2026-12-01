@@ -19,18 +19,27 @@ export function pruneMediaCache(db: Database, mediaDir: string, now = Date.now()
 		) ORDER BY rowid LIMIT ?`)
 		.all(Math.floor(now / 1000) - 7 * 86400, MEDIA_PRUNE_BATCH_LIMIT) as { id: string; path: string }[];
 	const result: MediaPruneResult = { scanned: rows.length, deleted: 0, stale: 0, failed: 0 };
+	const clearPath = db.prepare("UPDATE media SET local_path = NULL WHERE file_unique_id = ? AND local_path = ?");
 	for (const row of rows) {
 		const path = resolveMediaSourcePath(mediaDir, row.path);
+		let removable = false;
 		try {
 			if (path) {
 				unlinkSync(path);
 				result.deleted++;
-			} else result.stale++;
+			} else {
+				result.stale++;
+			}
+			removable = true;
 		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code === "ENOENT") result.stale++;
-			else result.failed++;
+			if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+				result.stale++;
+				removable = true;
+			} else {
+				result.failed++;
+			}
 		}
-		db.prepare("UPDATE media SET local_path = NULL WHERE file_unique_id = ? AND local_path = ?").run(row.id, row.path);
+		if (removable) clearPath.run(row.id, row.path);
 	}
 	return result;
 }

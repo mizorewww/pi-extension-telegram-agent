@@ -5,6 +5,7 @@ const API_BASE = "https://api.telegram.org";
 const CALL_TIMEOUT_MS = 10_000;
 const UPLOAD_TIMEOUT_MS = 120_000;
 const DOWNLOAD_TIMEOUT_MS = 30_000;
+const DOWNLOAD_MAX_BYTES = 20 * 1024 * 1024;
 const CHAT_ACTION_TIMEOUT_MS = 3500;
 // headroom on top of the long-poll window so the server-side timeout fires first
 const LONG_POLL_GRACE_MS = 10_000;
@@ -36,10 +37,23 @@ export interface InlineKeyboardMarkup {
 	inline_keyboard: { text: string; callback_data: string }[][];
 }
 
+function replyParams(replyToMessageId?: number) {
+	return replyToMessageId
+		? { reply_parameters: { message_id: replyToMessageId, allow_sending_without_reply: true } }
+		: {};
+}
+
 export class BotApi {
 	token: string;
 	constructor(token: string) {
 		this.token = token;
+	}
+
+	private redact(error: unknown): never {
+		if (error instanceof Error && this.token && error.message.includes(this.token)) {
+			error.message = error.message.replaceAll(this.token, "[REDACTED]");
+		}
+		throw error;
 	}
 
 	async call<T = unknown>(
@@ -51,12 +65,17 @@ export class BotApi {
 		const signal = externalSignal
 			? AbortSignal.any([externalSignal, AbortSignal.timeout(timeoutMs)])
 			: AbortSignal.timeout(timeoutMs);
-		const res = await fetch(`${API_BASE}/bot${this.token}/${method}`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify(params),
-			signal,
-		});
+		let res: Response;
+		try {
+			res = await fetch(`${API_BASE}/bot${this.token}/${method}`, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify(params),
+				signal,
+			});
+		} catch (error) {
+			this.redact(error);
+		}
 		return await parseApiResponse<T>(res);
 	}
 
@@ -71,11 +90,16 @@ export class BotApi {
 		for (const [key, value] of Object.entries(params))
 			form.append(key, typeof value === "string" ? value : JSON.stringify(value));
 		for (const file of files) form.append(file.field, new Blob([file.bytes]), file.name);
-		const res = await fetch(`${API_BASE}/bot${this.token}/${method}`, {
-			method: "POST",
-			body: form,
-			signal: AbortSignal.timeout(timeoutMs),
-		});
+		let res: Response;
+		try {
+			res = await fetch(`${API_BASE}/bot${this.token}/${method}`, {
+				method: "POST",
+				body: form,
+				signal: AbortSignal.timeout(timeoutMs),
+			});
+		} catch (error) {
+			this.redact(error);
+		}
 		return await parseApiResponse<T>(res);
 	}
 
@@ -114,7 +138,7 @@ export class BotApi {
 			chat_id: chatId,
 			text,
 			...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-			...(replyToMessageId ? { reply_parameters: { message_id: replyToMessageId } } : {}),
+			...replyParams(replyToMessageId),
 		});
 	}
 
@@ -136,7 +160,7 @@ export class BotApi {
 			chat_id: chatId,
 			text: html,
 			parse_mode: "HTML",
-			...(replyToMessageId ? { reply_parameters: { message_id: replyToMessageId } } : {}),
+			...replyParams(replyToMessageId),
 		});
 	}
 
@@ -145,7 +169,7 @@ export class BotApi {
 		return this.call("sendRichMessage", {
 			chat_id: chatId,
 			rich_message: { markdown },
-			...(replyToMessageId ? { reply_parameters: { message_id: replyToMessageId } } : {}),
+			...replyParams(replyToMessageId),
 		});
 	}
 
@@ -153,7 +177,7 @@ export class BotApi {
 		return this.call("sendSticker", {
 			chat_id: chatId,
 			sticker: fileId,
-			...(replyToMessageId ? { reply_parameters: { message_id: replyToMessageId } } : {}),
+			...replyParams(replyToMessageId),
 		});
 	}
 
@@ -191,11 +215,46 @@ export class BotApi {
 		const signal = externalSignal
 			? AbortSignal.any([externalSignal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)])
 			: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
-		const res = await fetch(`${API_BASE}/file/bot${this.token}/${filePath}`, {
-			signal,
-		});
-		if (!res.ok) throw new TelegramApiError(res.status, `file download failed: ${filePath}`);
-		return new Uint8Array(await res.arrayBuffer());
+		let res: Response;
+		try {
+			res = await fetch(`${API_BASE}/file/bot${this.token}/${filePath}`, { signal });
+		} catch (error) {
+			this.redact(error);
+		}
+		if (!res.ok) {
+			await res.body?.cancel();
+			throw new TelegramApiError(res.status, `file download failed: ${filePath}`);
+		}
+		const declared = Number(res.headers.get("content-length") ?? "0");
+		if (declared > DOWNLOAD_MAX_BYTES) {
+			await res.body?.cancel();
+			throw new TelegramApiError(413, "file exceeds 20 MB download limit");
+		}
+		if (!res.body) return new Uint8Array(0);
+		const chunks: Uint8Array[] = [];
+		let total = 0;
+		const reader = res.body.getReader();
+		try {
+			while (true) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				total += value.byteLength;
+				if (total > DOWNLOAD_MAX_BYTES) {
+					await reader.cancel();
+					throw new TelegramApiError(413, "file exceeds 20 MB download limit");
+				}
+				chunks.push(value);
+			}
+		} finally {
+			reader.releaseLock();
+		}
+		const out = new Uint8Array(total);
+		let offset = 0;
+		for (const chunk of chunks) {
+			out.set(chunk, offset);
+			offset += chunk.byteLength;
+		}
+		return out;
 	}
 
 	/** One photo or document, or an album of 2-10 of the same kind. Returns the sent messages. */
@@ -205,7 +264,7 @@ export class BotApi {
 		files: readonly Omit<UploadFile, "field">[],
 		replyToMessageId?: number,
 	): Promise<Record<string, unknown>[]> {
-		const reply = replyToMessageId ? { reply_parameters: { message_id: replyToMessageId } } : {};
+		const reply = replyParams(replyToMessageId);
 		if (files.length === 1) {
 			const method = kind === "photo" ? "sendPhoto" : "sendDocument";
 			const params = { chat_id: chatId, [kind]: "attach://f0", ...reply };

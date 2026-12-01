@@ -101,7 +101,7 @@ function preflight(
 		reject("reaction_without_target", "reaction requires reply_to: the reaction lands on the replied message");
 	if (params.reaction != null && !isReactionEmoji(params.reaction, context.allowedReactions)) {
 		// Decoration must not cost a whole extra provider turn: drop it when there is content.
-		if (!params.message && !params.sticker && !params.files?.length)
+		if (!params.message && !params.rich && !params.sticker && !params.files?.length)
 			reject(
 				"invalid_reaction_emoji",
 				`invalid reaction emoji: ${params.reaction} (use one this group allows${context.allowedReactions ? `: ${[...context.allowedReactions].join(" ")}` : ", e.g. 👍 ❤️ 🔥 🤣 🎉"})`,

@@ -35,7 +35,7 @@ export function applyRetention(
 				WHERE e.event_date < ? AND e.ingest_seq <= ?
 				AND NOT EXISTS (SELECT 1 FROM pending_telegram_dispatch p
 					WHERE p.chat_id = e.chat_id AND p.message_id = e.message_id)
-				ORDER BY e.ingest_seq LIMIT ?
+				ORDER BY e.event_date, e.ingest_seq LIMIT ?
 			)
 		`)
 			.run(eventCutoffSec, admittedThrough, BATCH_SIZE).changes;

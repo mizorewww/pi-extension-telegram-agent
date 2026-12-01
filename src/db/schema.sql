@@ -54,6 +54,12 @@ CREATE TABLE IF NOT EXISTS messages (
 -- so SQLite cannot seek it when comparing with media.file_unique_id.
 CREATE INDEX IF NOT EXISTS idx_messages_media_identity
  ON messages(CAST(json_extract(media, '$.file_unique_id') AS TEXT)) WHERE media IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_chat_sender_id
+ ON messages(chat_id, sender_id, message_id) WHERE sender_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_chat_reply_to
+ ON messages(chat_id, reply_to_message_id, message_id) WHERE reply_to_message_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_messages_chat_date
+ ON messages(chat_id, date, message_id);
 
 CREATE TABLE IF NOT EXISTS message_revisions (
 	chat_id INTEGER NOT NULL,
@@ -80,7 +86,8 @@ CREATE TABLE IF NOT EXISTS message_events (
 );
 CREATE INDEX IF NOT EXISTS idx_message_events_chat_seq ON message_events(chat_id, ingest_seq);
 CREATE INDEX IF NOT EXISTS idx_message_events_message_seq ON message_events(chat_id, message_id, ingest_seq);
-CREATE INDEX IF NOT EXISTS idx_message_events_date ON message_events(event_date);
+DROP INDEX IF EXISTS idx_message_events_date;
+CREATE INDEX IF NOT EXISTS idx_message_events_date_seq ON message_events(event_date, ingest_seq);
 
 CREATE TRIGGER IF NOT EXISTS trg_messages_event_insert
 AFTER INSERT ON messages
@@ -162,6 +169,7 @@ CREATE TABLE IF NOT EXISTS media (
 	sticker_emoji TEXT,
 	short_id TEXT UNIQUE -- s<N> catalog id shown to the model for sticker sending
 );
+CREATE INDEX IF NOT EXISTS idx_media_local_path ON media(file_unique_id) WHERE local_path IS NOT NULL;
 
 -- The bot's telegram file_id -> our media identity (file_id is bot-specific)
 CREATE TABLE IF NOT EXISTS media_file_ids (
@@ -176,6 +184,7 @@ CREATE TABLE IF NOT EXISTS aliases (
 	alias TEXT NOT NULL,
 	PRIMARY KEY (chat_id, user_id)
 );
+CREATE INDEX IF NOT EXISTS idx_aliases_chat_alias ON aliases(chat_id, alias);
 
 -- daemon-wide singleton state (poll offset, bot identity, box reset time)
 CREATE TABLE IF NOT EXISTS daemon_state (
