@@ -73,7 +73,7 @@ log.info("daemon", "bot_configured", {
 	timezone: config.timezone,
 });
 // The bot's identity recognizes its own messages and mentions; it also owns the archive's file_ids.
-const api = new BotApi(bot.token);
+const api = new BotApi(bot.token, config.telegramProxy);
 const me = await api.getMe();
 const db = openDb(config.dbPath);
 const storedChatId = getDaemonState(db, "group_chat_id");

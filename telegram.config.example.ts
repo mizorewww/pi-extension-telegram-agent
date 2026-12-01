@@ -17,6 +17,8 @@ export default {
 	persona_path: "personas/template.en.md",
 	// IANA time zone for timestamps, cron schedules, and the work box; defaults to host time zone or UTC.
 	// timezone: "UTC",
+	// Optional HTTP(S) CONNECT proxy for Telegram Bot API calls (put credential-bearing URLs in .env as `telegram_proxy`).
+	// telegram_proxy: "http://127.0.0.1:7890",
 
 	// ===== Joining in =====
 	// Mentions, replies and the name from a human always get a reply. Every other message (other
