@@ -120,13 +120,19 @@ export function ensureVision(
 			| undefined;
 		if (!media || !isVisionMedia(media.kind, media.mime)) return null;
 		if (media.vision) return (JSON.parse(media.vision) as { text: string | null }).text;
-		const kind: VisionKind = isVideoMedia(media.kind, media.mime)
-			? "video"
-			: media.kind === "sticker"
-				? "sticker"
-				: "photo";
 		const run = async () => {
 			const prepared = await prepareMediaImages(db, api, fileUniqueId, options);
+			const kind: VisionKind = prepared.ok
+				? prepared.kind === "video"
+					? "video"
+					: media.kind === "sticker"
+						? "sticker"
+						: "photo"
+				: isVideoMedia(media.kind, media.mime)
+					? "video"
+					: media.kind === "sticker"
+						? "sticker"
+						: "photo";
 			const result = prepared.ok
 				? await executor.describe({
 						kind,

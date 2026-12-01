@@ -41,11 +41,61 @@ export interface EnsureLocalMediaOptions {
 export function sourceMediaMimeForPath(path: string): SourceMediaMime | null {
 	return MIMES[extname(path).slice(1).toLowerCase() as keyof typeof MIMES] ?? null;
 }
+export function isGifBytes(bytes: Uint8Array): boolean {
+	return (
+		bytes.length >= 6 &&
+		bytes[0] === 0x47 &&
+		bytes[1] === 0x49 &&
+		bytes[2] === 0x46 &&
+		bytes[3] === 0x38 &&
+		(bytes[4] === 0x37 || bytes[4] === 0x39) &&
+		bytes[5] === 0x61
+	);
+}
+/** True when GIF bytes contain two or more image frames (animated GIF). */
+export function isAnimatedGif(bytes: Uint8Array): boolean {
+	if (!isGifBytes(bytes) || bytes.length < 14) return false;
+	let i = 13;
+	const packed = bytes[10];
+	if (packed & 0x80) i += 3 * (1 << ((packed & 0x07) + 1));
+	let frames = 0;
+	const skipSubBlocks = () => {
+		while (i < bytes.length) {
+			const len = bytes[i++];
+			if (len === 0) break;
+			i += len;
+		}
+	};
+	while (i < bytes.length) {
+		const block = bytes[i++];
+		if (block === 0x3b) break;
+		if (block === 0x21) {
+			if (i >= bytes.length) break;
+			i++; // extension label
+			skipSubBlocks();
+			continue;
+		}
+		if (block === 0x2c) {
+			frames++;
+			if (frames >= 2) return true;
+			if (i + 9 > bytes.length) break;
+			const localPacked = bytes[i + 8];
+			i += 9;
+			if (localPacked & 0x80) i += 3 * (1 << ((localPacked & 0x07) + 1));
+			if (i >= bytes.length) break;
+			i++; // LZW minimum code size
+			skipSubBlocks();
+			continue;
+		}
+		break;
+	}
+	return false;
+}
 export function isVideoMedia(kind: string, mime: string | null | undefined): boolean {
 	return (
 		["video", "video_note", "animation"].includes(kind) ||
 		(kind === "document" && Boolean(mime?.startsWith("video/"))) ||
-		(kind === "sticker" && mime === "video/webm")
+		(kind === "sticker" && (mime === "video/webm" || mime === "image/gif"))
 	);
 }
 export function isVisionMedia(kind: string, mime: string | null | undefined): boolean {

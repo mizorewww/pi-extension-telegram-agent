@@ -30,10 +30,12 @@ import {
 } from "../db/message-events.ts";
 import {
 	ensureStickerCatalog,
+	stickerCatalogAdditions,
 	stickerCatalogSnapshot,
 	type StickerCatalogSnapshot,
 	batchStickerCandidates,
 	projectStickerNotes,
+	visibleCatalogStickerIds,
 } from "../media/sticker-catalog.ts";
 import { prepareMediaImages } from "../media/prepare-images.ts";
 import { ensureVision, type VisionExecutor } from "../media/vision.ts";
@@ -306,15 +308,33 @@ export class BotRuntime {
 		}
 	}
 
-	/** Catalog descriptions refresh only when the context restarts anyway; otherwise a restart would reset it. */
+	/**
+	 * The catalog block is frozen with the context and replaced only when the context restarts anyway;
+	 * stickers added meanwhile are announced by append-only batch notes instead of resetting the context.
+	 */
 	private async refreshPrompt(force: boolean): Promise<void> {
 		const current = stickerCatalogSnapshot(this.db, this.bot.stickerSets);
 		const catalog = await this.conversation.commit(async (tx) => {
 			const state = await tx.doc(TelegramState, this.conversation.id);
-			if (force || state.stickerCatalog?.ids !== current.ids) state.stickerCatalog = current;
+			if (force || !state.stickerCatalog) state.stickerCatalog = current;
 			return state.stickerCatalog!.block;
 		}, context);
 		this.prompt = buildSystemPrompt(this.persona, this.bot.tools, catalog);
+	}
+
+	/** Fit complete catalog addition lines inside the remaining batch budget before appending batch candidates. */
+	private composeStickerNote(
+		catalog: StickerCatalogSnapshot | null,
+		visibleNotes: Iterable<string | undefined>,
+		candidates: string,
+		budget: number,
+	): string {
+		if (budget <= 0) return "";
+		const knownIds = catalog ? visibleCatalogStickerIds(catalog.ids, visibleNotes) : [];
+		const notice = catalog ? stickerCatalogAdditions(this.db, this.bot.stickerSets, knownIds, budget).note : "";
+		const candidateBudget = notice ? Math.max(0, budget - notice.length - 2) : budget;
+		const boundedCandidates = boundedText(candidates, candidateBudget);
+		return [notice, boundedCandidates].filter(Boolean).join("\n\n");
 	}
 
 	private state() {
@@ -341,6 +361,7 @@ export class BotRuntime {
 				this.bot.cacheRetention,
 				this.config.media.mode,
 				this.bot.tools,
+				this.bot.stickerSets,
 				this.prompt,
 				this.toolFingerprint,
 			]),
@@ -487,6 +508,9 @@ export class BotRuntime {
 		const epoch = (await this.state())!.epoch;
 		await this.prepareVision();
 		const requestId = `telegram:${trigger.chatId}:${trigger.messageId}`;
+		const retainedNotes = (await this.conversation.context(context)).entries.map((entry) =>
+			entry.kind === "telegram.input" ? metadata(entry)?.stickerNote : undefined,
+		);
 		const result = await this.conversation.commit(async (tx): Promise<TriggerResult> => {
 			const state = await tx.doc(TelegramState, this.conversation.id);
 			if (this.stopping || this.changing || state.epoch !== epoch) return "skipped_stopping";
@@ -537,7 +561,13 @@ export class BotRuntime {
 			const segments = serializeMessageSegments(this.db, selected, MAX_MESSAGE_CHARS);
 			if (currentIsPending) state.pending[String(trigger.messageId)] = segments.at(-1)!.text;
 			const content = [segments.map((segment) => segment.text).join("\n"), owed].filter(Boolean).join("\n\n");
-			const stickerNote = boundedText(
+			const inbox = await tx.doc(InboxDoc, this.conversation.id);
+			const queuedNotes = inbox.items.map((item) =>
+				item.mode === "write" ? undefined : (item.entry?.data as { stickerNote?: string } | undefined)?.stickerNote,
+			);
+			const stickerNote = this.composeStickerNote(
+				state.stickerCatalog,
+				[...retainedNotes, ...queuedNotes],
 				batchStickerCandidates(
 					this.db,
 					this.config.groupChatId,
@@ -551,7 +581,7 @@ export class BotRuntime {
 					],
 					this.bot.stickerSets,
 				),
-				Math.min(MAX_MESSAGE_CHARS, MAX_INPUT_CHARS - content.length),
+				Math.max(0, Math.min(MAX_MESSAGE_CHARS, MAX_INPUT_CHARS - content.length)),
 			);
 			await this.conversation.admit(tx, {
 				type: "input",

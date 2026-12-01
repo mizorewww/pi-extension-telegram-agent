@@ -72,8 +72,13 @@ function stickerDescription(vision: string | null): string {
 	const text = vision ? (JSON.parse(vision) as { text?: string | null }).text : null;
 	return text?.replace(/\s+/g, " ").trim().slice(0, 60) ?? "";
 }
+const CATALOG_ADDITIONS_HEADER = `${SYSTEM_NOTE_LABEL}表情库新收了这些，之后也可以发：\n`;
+
 function stickerLine(row: CatalogRow): string {
-	const description = [row.sticker_emoji, stickerDescription(row.vision)].filter(Boolean).join(" ");
+	const vision = stickerDescription(row.vision);
+	// Hosts that store a curated label as both emoji and description (or extend it) would otherwise print it twice.
+	const emoji = row.sticker_emoji?.replace(/\s+/g, " ").trim() ?? "";
+	const description = emoji && vision.startsWith(emoji) ? vision : [emoji, vision].filter(Boolean).join(" ");
 	return `${row.short_id}${description ? `: ${description}` : ""}`;
 }
 // A type alias, not an interface: Pi docs require JSON-compatible index signatures.
@@ -84,6 +89,52 @@ export function stickerCatalogSnapshot(db: Database, sets: readonly string[]): S
 	return {
 		ids: rows.map((row) => row.short_id).join(","),
 		block: rows.length ? `# Sticker 目录\n\n${rows.map(stickerLine).join("\n")}` : "",
+	};
+}
+/** Catalog sticker ids currently visible to the model: the frozen prompt catalog plus retained addition notices. */
+export function visibleCatalogStickerIds(frozenIds: string, notes: Iterable<string | undefined>): string[] {
+	const seen = new Set(frozenIds.split(",").filter(Boolean));
+	for (const note of notes) {
+		if (!note) continue;
+		for (const section of note.split("\n\n")) {
+			if (!section.startsWith(CATALOG_ADDITIONS_HEADER)) continue;
+			for (const line of section.slice(CATALOG_ADDITIONS_HEADER.length).split("\n")) {
+				const id = line.match(/^(s\d+)(?::|$)/)?.[1];
+				if (id) seen.add(id);
+			}
+		}
+	}
+	return [...seen];
+}
+/**
+ * Catalog entries added since `knownIds` (the frozen prompt catalog plus retained addition notices).
+ * Announced through an append-only batch note so the system prompt never changes mid-context;
+ * only complete lines that fit within `maxChars` are emitted and marked known.
+ */
+export function stickerCatalogAdditions(
+	db: Database,
+	sets: readonly string[],
+	knownIds: readonly string[] | string,
+	maxChars = Infinity,
+): { ids: string; note: string } {
+	const rows = catalogRows(db, sets);
+	const knownList = typeof knownIds === "string" ? knownIds.split(",").filter(Boolean) : knownIds.filter(Boolean);
+	const known = new Set(knownList);
+	const candidates = rows.filter((row) => !known.has(row.short_id)).slice(0, 20);
+	const lines: string[] = [];
+	const announcedIds: string[] = [];
+	let used = CATALOG_ADDITIONS_HEADER.length;
+	for (const row of candidates) {
+		const line = stickerLine(row);
+		const needed = (lines.length ? 1 : 0) + line.length;
+		if (used + needed > maxChars) break;
+		lines.push(line);
+		announcedIds.push(row.short_id);
+		used += needed;
+	}
+	return {
+		ids: [...known, ...announcedIds].join(","),
+		note: lines.length ? `${CATALOG_ADDITIONS_HEADER}${lines.join("\n")}` : "",
 	};
 }
 /** A batch's note is rendered once and stays at that position for the life of the context. */

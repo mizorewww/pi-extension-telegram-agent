@@ -5,7 +5,12 @@ import { DatabaseSync as Database } from "node:sqlite";
 import { readFileSync } from "node:fs";
 import type { Message } from "@earendil-works/pi-ai";
 import type { EntryRecord } from "@earendil-works/pi-durable";
-import { projectStickerNotes } from "../src/media/sticker-catalog.ts";
+import {
+	assignStickerShortId,
+	projectStickerNotes,
+	stickerCatalogAdditions,
+	stickerCatalogSnapshot,
+} from "../src/media/sticker-catalog.ts";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -27,7 +32,7 @@ import {
 } from "../src/agent/tools.ts";
 process.env.TZ = "Asia/Singapore";
 const GOLDEN = {
-	schemaVersion: 59,
+	schemaVersion: 60,
 	systemZhTemplate: "50ffcdb70e57",
 	systemEnTemplate: "be09421b7655",
 	systemSandboxTemplate: "96efc7945c60",
@@ -42,6 +47,8 @@ const GOLDEN = {
 	fixedOfferedTools: "6debf298f680",
 	fixedCodemodeSection: "c00d71c8c0f1",
 	replyRecovery: "4fc7e277e338",
+	stickerCatalog: "90fc02e5c94d",
+	stickerCatalogAddition: "892f8ec78944",
 	eventSerialize: "a05c0584eb08",
 	boundedBatchSerialize: "0311b765bbce",
 };
@@ -108,6 +115,41 @@ test("prompt and native tool protocol hashes are stable", async () => {
 		fixedOfferedTools,
 		fixedCodemodeSection,
 		replyRecovery: sha256Short(REPLY_RECOVERY_PROMPT),
+		stickerCatalog: (() => {
+			const db = schemaDb();
+			try {
+				const insert = (uid: string, emoji: string, text: string) => {
+					db.prepare(
+						"INSERT INTO media (file_unique_id, kind, mime, sticker_set, sticker_emoji, vision) VALUES (?, 'sticker', 'image/webp', 'pack', ?, ?)",
+					).run(uid, emoji, JSON.stringify({ text }));
+					db.prepare("INSERT INTO media_file_ids (file_id, file_unique_id) VALUES (?, ?)").run(`fid_${uid}`, uid);
+					assignStickerShortId(db, uid);
+				};
+				insert("u1", "😺", "😺 smiling cat");
+				insert("u2", "🔥", "thumbs up");
+				return sha256Short(stickerCatalogSnapshot(db, ["pack"]).block);
+			} finally {
+				db.close();
+			}
+		})(),
+		stickerCatalogAddition: (() => {
+			const db = schemaDb();
+			try {
+				const insert = (uid: string, emoji: string, text: string) => {
+					db.prepare(
+						"INSERT INTO media (file_unique_id, kind, mime, sticker_set, sticker_emoji, vision) VALUES (?, 'sticker', 'image/webp', 'pack', ?, ?)",
+					).run(uid, emoji, JSON.stringify({ text }));
+					db.prepare("INSERT INTO media_file_ids (file_id, file_unique_id) VALUES (?, ?)").run(`fid_${uid}`, uid);
+					assignStickerShortId(db, uid);
+				};
+				insert("u1", "😺", "😺 smiling cat");
+				const frozen = stickerCatalogSnapshot(db, ["pack"]);
+				insert("u2", "🔥", "thumbs up");
+				return sha256Short(stickerCatalogAdditions(db, ["pack"], frozen.ids).note);
+			} finally {
+				db.close();
+			}
+		})(),
 		eventSerialize: GOLDEN.eventSerialize,
 		boundedBatchSerialize: GOLDEN.boundedBatchSerialize,
 	};

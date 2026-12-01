@@ -4,6 +4,8 @@ import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import {
 	dedupeInFlight,
 	ensureLocalMedia,
+	isAnimatedGif,
+	isGifBytes,
 	isVideoMedia,
 	isVisionMedia,
 	type LocalMediaFailure,
@@ -41,15 +43,28 @@ export function prepareMediaImages(
 			| { kind: string; mime: string | null }
 			| undefined;
 		if (!media || !isVisionMedia(media.kind, media.mime)) return { ok: false, outcome: "media_unavailable" };
-		const video = isVideoMedia(media.kind, media.mime);
-		if (video && !options.videoTranscoder) return { ok: false, outcome: "video_transcoder_unavailable" };
+		const gifStickerMime = media.kind === "sticker" && media.mime === "image/gif";
+		const strictVideo = isVideoMedia(media.kind, media.mime) && !gifStickerMime;
+		if (strictVideo && !options.videoTranscoder) return { ok: false, outcome: "video_transcoder_unavailable" };
 		const local = await ensureLocalMedia(db, api, fileUniqueId, options);
 		if (!local.ok) return local;
-		let sources: PreparedImage[] = [local];
-		if (video) {
+		const actualMime = isGifBytes(local.bytes) ? "image/gif" : local.mimeType;
+		const animatedGifSticker =
+			media.kind === "sticker" &&
+			(actualMime === "image/gif" || media.mime === "image/gif") &&
+			isAnimatedGif(local.bytes);
+		let video = strictVideo;
+		let sources: PreparedImage[] = [{ bytes: local.bytes, mimeType: actualMime }];
+		if (strictVideo) {
 			const frames = await extractVideoFrames(local);
 			if (!frames.ok) return frames;
 			sources = frames.frames;
+		} else if (animatedGifSticker && options.videoTranscoder) {
+			const frames = await extractVideoFrames(local);
+			if (frames.ok) {
+				video = true;
+				sources = frames.frames;
+			}
 		}
 		const images: PreparedImage[] = [];
 		for (const source of sources) {
