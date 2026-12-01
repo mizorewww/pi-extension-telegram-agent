@@ -27,14 +27,14 @@ import {
 } from "../src/agent/tools.ts";
 process.env.TZ = "Asia/Singapore";
 const GOLDEN = {
-	schemaVersion: 58,
+	schemaVersion: 59,
 	systemZhTemplate: "50ffcdb70e57",
 	systemEnTemplate: "be09421b7655",
 	systemSandboxTemplate: "96efc7945c60",
 	tools: "02ab5d272e8f",
 	codemodeTools: "1c81904886d7",
 	sendWithFiles: "86842ebf2fdb",
-	semanticMessages: "9f6683bc3ff0",
+	semanticMessages: "10eec623888a",
 	cronTool: "ff11c12a1a4e",
 	taskTool: "95b11f2e76f5",
 	jobTool: "fa836a87d7f2",

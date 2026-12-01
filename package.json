@@ -15,13 +15,13 @@
 		"release:package": "npm run build && node scripts/release.mjs"
 	},
 	"dependencies": {
-		"@earendil-works/chord": "1.5.2",
-		"@earendil-works/pi-ai": "1.5.2",
-		"@earendil-works/pi-codemode": "1.5.2",
-		"@earendil-works/pi-coding-agent": "1.5.2",
-		"@earendil-works/pi-durable": "1.5.2",
-		"@earendil-works/pi-env": "1.5.2",
-		"@earendil-works/pi-schema": "1.5.2",
+		"@earendil-works/chord": "1.7.0",
+		"@earendil-works/pi-ai": "1.7.0",
+		"@earendil-works/pi-codemode": "1.7.0",
+		"@earendil-works/pi-coding-agent": "1.7.0",
+		"@earendil-works/pi-durable": "1.7.0",
+		"@earendil-works/pi-env": "1.7.0",
+		"@earendil-works/pi-schema": "1.7.0",
 		"jiti": "2.7.0",
 		"marked": "18.0.11"
 	},

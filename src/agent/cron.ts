@@ -1,4 +1,4 @@
-import { type Database, getDaemonState, setDaemonState } from "../db/db.ts";
+import { type Database, getDaemonState, setDaemonState, transaction } from "../db/db.ts";
 
 export type CronJob = { id: string; schedule: string; prompt: string; next: number; once: boolean };
 
@@ -53,30 +53,46 @@ export const describeCrons = (db: Database): string =>
 		.join("\n");
 
 export function addCron(db: Database, schedule: string, prompt: string): string {
-	const jobs = read(db);
-	if (jobs.length >= 16) throw new Error("cron limit (16) reached");
 	const parsed = parseSchedule(schedule);
-	const seq = Number(getDaemonState(db, "cron_seq") ?? "0") + 1;
-	setDaemonState(db, "cron_seq", String(seq));
-	const job: CronJob = { id: `c${seq}`, schedule: schedule.trim(), prompt: prompt.trim(), ...parsed };
-	write(db, [...jobs, job]);
+	const job = transaction(db, () => {
+		const jobs = read(db);
+		if (jobs.length >= 16) throw new Error("cron limit (16) reached");
+		const seq = Number(getDaemonState(db, "cron_seq") ?? "0") + 1;
+		setDaemonState(db, "cron_seq", String(seq));
+		const created: CronJob = { id: `c${seq}`, schedule: schedule.trim(), prompt: prompt.trim(), ...parsed };
+		write(db, [...jobs, created]);
+		return created;
+	});
 	return `${job.id} scheduled for ${fmt(job.next)}`;
 }
 
 export function removeCron(db: Database, id: string): boolean {
-	const jobs = read(db);
-	const kept = jobs.filter((j) => j.id !== id);
-	if (kept.length !== jobs.length) write(db, kept);
-	return kept.length !== jobs.length;
+	return transaction(db, () => {
+		const jobs = read(db);
+		const kept = jobs.filter((j) => j.id !== id);
+		if (kept.length !== jobs.length) write(db, kept);
+		return kept.length !== jobs.length;
+	});
 }
 
-export function tickCrons(db: Database, fire: (job: CronJob) => boolean, now = Date.now()): void {
-	const jobs = read(db);
-	if (!jobs.some((j) => j.next <= now)) return;
-	write(
-		db,
-		jobs.flatMap((j) =>
-			j.next > now || !fire(j) ? [j] : j.once ? [] : [{ ...j, next: parseSchedule(j.schedule, now).next }],
-		),
-	);
+export async function tickCrons(
+	db: Database,
+	fire: (job: CronJob) => boolean | Promise<boolean>,
+	now = Date.now(),
+): Promise<void> {
+	const due = read(db).filter((j) => j.next <= now);
+	if (due.length === 0) return;
+	const fired = new Set<string>();
+	for (const job of due) {
+		if (await fire(job)) fired.add(`${job.id}:${job.next}`);
+	}
+	if (fired.size === 0) return;
+	transaction(db, () => {
+		write(
+			db,
+			read(db).flatMap((j) =>
+				!fired.has(`${j.id}:${j.next}`) ? [j] : j.once ? [] : [{ ...j, next: parseSchedule(j.schedule, now).next }],
+			),
+		);
+	});
 }

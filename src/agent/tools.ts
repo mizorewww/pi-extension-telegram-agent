@@ -220,7 +220,7 @@ export function sendToolWithFiles() {
 	};
 }
 
-/** tg_messages plus semantic recall over indexed conversation windows (tools.semantic). */
+/** tg_messages plus semantic recall over indexed conversation windows (semantic config). */
 export function messagesToolWithSemantic() {
 	const base = CODEMODE_TOOL_DEFS[0];
 	return {
@@ -253,7 +253,7 @@ semantic 可与 sender、since、until、before_id、after_id、has_media、text
 		}),
 		structuredOutputSchema: obj({
 			...MESSAGES_OUTPUT_PROPS,
-			matches: opt(arr(obj({ first_id: int(), last_id: int(), score: num() }))),
+			matches: opt(arr(obj({ first_id: int(), last_id: int(), score: num(), in_rows: bool() }))),
 		}),
 	};
 }

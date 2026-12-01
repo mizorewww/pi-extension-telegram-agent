@@ -1,5 +1,6 @@
 // Rootless Docker owns isolation; Pi owns file access, shell execution and cancellation.
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -10,12 +11,14 @@ import { Connection, RemoteExecutionEnv } from "@earendil-works/pi-env";
 export const BOX_WORKDIR = "/work";
 export const BOX_OUTPUT_MAX_BYTES = 1024 * 1024;
 export interface BoxConfig {
+	name?: string;
 	image: string;
 	dockerHost: string;
 	memory: string;
 	cpus: number;
 	pids: number;
 	network: boolean;
+	timezone?: string;
 }
 export interface DockerResult {
 	code: number;
@@ -63,7 +66,7 @@ export function normalizeBoxPath(path: string): string {
 	return normalized;
 }
 
-export function isolationArgs(network: boolean): string[] {
+export function isolationArgs(network: boolean, volume = "tg-work", timezone?: string): string[] {
 	return [
 		"--user",
 		"1000:1000",
@@ -76,10 +79,13 @@ export function isolationArgs(network: boolean): string[] {
 		network ? "bridge" : "none",
 		"--env",
 		`HOME=${BOX_WORKDIR}/.home`,
+		...(timezone ? ["--env", `TZ=${timezone}`] : []),
 		"--volume",
-		`tg-work:${BOX_WORKDIR}`,
+		`${volume}:${BOX_WORKDIR}`,
 	];
 }
+
+const SPEC_LABEL = "io.pi-telegram-agent.spec";
 
 export class WorkBox {
 	private readonly config: BoxConfig;
@@ -92,8 +98,8 @@ export class WorkBox {
 	constructor(config: BoxConfig, docker: DockerRunner = runDocker, environment?: ExecutionEnv) {
 		this.config = config;
 		this.docker = docker;
-		this.container = "tg-box";
-		this.volume = "tg-work";
+		this.container = config.name ?? "tg-box";
+		this.volume = this.container === "tg-box" ? "tg-work" : `${this.container}-work`;
 		const connection = new Connection({
 			command: async () => {
 				await this.ensure();
@@ -113,7 +119,23 @@ export class WorkBox {
 	private call(args: readonly string[]) {
 		return this.docker(args, { dockerHost: this.config.dockerHost, timeoutMs: 60_000 });
 	}
-	runArgs(): string[] {
+	private specHash(imageId = this.config.image): string {
+		return createHash("sha256")
+			.update(
+				JSON.stringify([
+					imageId,
+					this.volume,
+					this.config.network,
+					this.config.memory,
+					this.config.cpus,
+					this.config.pids,
+					this.config.timezone ?? "",
+				]),
+			)
+			.digest("hex")
+			.slice(0, 16);
+	}
+	runArgs(spec = this.specHash()): string[] {
 		return [
 			"run",
 			"--detach",
@@ -121,7 +143,9 @@ export class WorkBox {
 			this.container,
 			"--hostname",
 			"box",
-			...isolationArgs(this.config.network),
+			"--label",
+			`${SPEC_LABEL}=${spec}`,
+			...isolationArgs(this.config.network, this.volume, this.config.timezone),
 			"--tmpfs",
 			"/tmp:rw,nosuid,nodev,size=256m",
 			"--memory",
@@ -147,11 +171,19 @@ export class WorkBox {
 		return this.exclusive(() => this.start());
 	}
 	private async start(): Promise<void> {
-		const state = await this.call(["inspect", "--format", "{{.State.Running}} {{.Config.Image}}", this.container]);
-		if (state.code === 0 && new TextDecoder().decode(state.stdout).trim() === `true ${this.config.image}`) return;
+		const image = await this.call(["image", "inspect", "--format", "{{.Id}}", this.config.image]);
+		const imageId = image.code === 0 ? new TextDecoder().decode(image.stdout).trim() : this.config.image;
+		const spec = this.specHash(imageId);
+		const state = await this.call([
+			"inspect",
+			"--format",
+			`{{.State.Running}} {{index .Config.Labels "${SPEC_LABEL}"}}`,
+			this.container,
+		]);
+		if (state.code === 0 && new TextDecoder().decode(state.stdout).trim() === `true ${spec}`) return;
 		if (state.code === 0) await this.call(["rm", "--force", this.container]);
 		for (const args of [
-			this.runArgs(),
+			this.runArgs(spec),
 			["exec", this.container, "mkdir", "-p", `${BOX_WORKDIR}/.home`, `${BOX_WORKDIR}/inbox`],
 		]) {
 			if ((await this.call(args)).code !== 0) throw new BoxError("box start failed");

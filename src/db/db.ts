@@ -20,7 +20,7 @@ export function transaction<T>(db: Database, action: () => T): T {
 
 const SCHEMA_PATH = join(import.meta.dirname, "schema.sql");
 
-export function openDb(dbPath: string, _botUserId?: number): Database {
+export function openDb(dbPath: string): Database {
 	if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
 	const db = new Database(dbPath, { timeout: 5_000 });
 	db.exec("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA wal_autocheckpoint = 1000;");

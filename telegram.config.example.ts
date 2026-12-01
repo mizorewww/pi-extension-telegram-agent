@@ -1,5 +1,5 @@
 // /etc/pi-telegram-agent/telegram.config.ts (or TG_CONFIG_DIR). Secrets live beside it in .env (`key: value`);
-// this file only names the .env key of the bot token. Restart the daemon to apply changes;
+// all LLM, classifier, and embedding credentials live in Pi's auth store. Restart the daemon to apply changes;
 // the admin group command `/model` writes back into this file. Unknown or misspelled
 // fields are rejected at startup.
 // Relative persona and workflow paths are relative to this configuration directory.
@@ -15,20 +15,28 @@ export default {
 	token_env: "telegram_bot_token",
 	// Persona file. Copy a public template to an ignored local file before personalizing.
 	persona_path: "personas/template.en.md",
+	// IANA time zone for timestamps, cron schedules, and the work box; defaults to host time zone or UTC.
+	// timezone: "UTC",
 
 	// ===== Joining in =====
 	// Mentions, replies and the name from a human always get a reply. Every other message (other
-	// bots included) is judged by a classifier model; without a decider every message gets a turn.
-	// A higher threshold makes the bot quieter. google/<model> calls the Gemini Decisions API with
-	// gemini_api_key from .env and also sees recent images; any other provider is a Pi classifier
-	// and needs Pi auth. examples_path is an optional markdown file of labelled examples (kept out
-	// of git; see README); measured, they help pplx-decider but not gemini-decision-1.
-	// decider: { model: "google/gemini-decision-1", threshold: 0.18 },
+	// bots included) is judged by a Pi classifier model; without a decider every human message gets a turn.
+	// Classifiers with image input (e.g. openrouter/google/gemini-decision-1) also inspect recent media.
+	// examples_path is an optional markdown file of labelled examples (kept out of git; see README).
+	// decider: { model: "openrouter/google/gemini-decision-1", threshold: 0.18 },
+
+	// ===== Semantic archive recall (needs tools.codemode and Pi auth for the provider) =====
+	// Any OpenAI-compatible /embeddings model served by a configured Pi provider.
+	// semantic: {
+	// 	model: "openrouter/qwen/qwen3-embedding-8b",
+	// 	dimensions: 768,
+	// 	query_prefix: "Instruct: Given a description of something said in a group chat, retrieve the chat snippets where it was discussed\nQuery:",
+	// },
 
 	// ===== Models (omit provider/model to inherit Pi's /login + /model defaults) =====
 
-	provider: "openai-codex",
-	model: "gpt-5.6-luna",
+	provider: "openai",
+	model: "gpt-6.2-sol",
 	// Thinking level. Defaults to off; must be a level the model supports (see Pi /model),
 	// otherwise startup fails instead of silently using another level.
 	reasoning_effort: "off",
@@ -46,7 +54,7 @@ export default {
 	compaction_keep_recent: 20_000,
 	// provider/model that writes the summaries; defaults to the chat model. Needs Pi auth, and a
 	// context window larger than compaction_threshold.
-	// compaction_model: "devin/swe-2",
+	// compaction_model: "openai/gpt-6.2-sol",
 	// Quiet time after a turn before unaddressed messages are judged again.
 	cooldown_ms: 2_000,
 	// Per-attempt provider timeout and extra retries (backoff 10s/20s/40s ...).
@@ -54,7 +62,7 @@ export default {
 	provider_retries: 2,
 
 	// ===== Work box for tools.sandbox (host setup: README.md) =====
-	// sandbox: { image: "tg-box:4", docker_host: "unix:///run/tgbox/docker.sock", memory: "1g", cpus: 2, pids: 256, network: true },
+	// sandbox: { name: "tg-box", image: "tg-box:5", docker_host: "unix:///run/tgbox/docker.sock", memory: "1g", cpus: 2, pids: 256, network: true },
 
 	// Each workflow directory contains AGENTS.md instructions for a native Pi child conversation.
 	// tasks: { workflows: { search: "~/pi-tasks/search" }, max_running: 2, timeout_minutes: 45 },
@@ -75,8 +83,8 @@ export default {
 	raw_update_retention_days: 30, // raw Telegram updates
 	message_event_retention_days: 365, // message events
 
-	// Numeric Telegram user ids allowed to use /model, /new, /compact and /box (usernames can
-	// change hands, so they are not accepted). Empty denies those commands to everyone.
+	// Numeric Telegram user ids allowed to use /model, /new, /compact, /task cancel and /box.
+	// Empty denies those commands to everyone.
 	telegram_admins: [],
 
 	// Sticker sets baked into the system prompt; the bot sends them by short id.
@@ -84,7 +92,6 @@ export default {
 	tools: {
 		send: true,
 		search: false, // needs tiny_fish_api_key in .env
-		semantic: false, // tg_messages semantic recall; needs codemode and gemini_api_key in .env
 		codemode: false, // Pi-native JavaScript scripts that can call the other tools; off by default
 		sandbox: false, // native Pi file/shell tools in a Linux work box (needs sandbox section)
 		tasks: false, // native Pi background tasks using the work box (needs sandbox and tasks)

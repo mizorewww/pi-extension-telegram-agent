@@ -6,10 +6,9 @@ import { setImmediate } from "node:timers/promises";
 import {
 	createInstalledPiModelRuntime,
 	createSharedModelRuntime,
-	PiModelConfigurationError,
 	piAuthSource,
+	preflightBotModels,
 } from "../agent/model-runtime.ts";
-import { createDecider } from "../agent/decider.ts";
 import { MessageRouter } from "../agent/router.ts";
 import { BotRuntime } from "../agent/runtime.ts";
 import type { MessageRow } from "../agent/serialize.ts";
@@ -22,7 +21,7 @@ import { createPiVisionExecutor } from "../media/vision.ts";
 import { VisionScheduler } from "../media/vision-scheduler.ts";
 import { errorCategory, log } from "../observability/log.ts";
 import { BOX_RESET_CHECK_MS, runWeeklyBoxReset } from "../sandbox/schedule.ts";
-import { EMBEDDING_PROVIDER, SemanticError, SemanticIndex } from "../tools/semantic.ts";
+import { resolveEmbeddingEndpoint, SemanticIndex } from "../tools/semantic.ts";
 import { BotApi } from "../telegram/api.ts";
 import {
 	parseTelegramControlCallback,
@@ -36,6 +35,7 @@ import { Poller } from "../telegram/poller.ts";
 
 // systemd is the only supervisor and keeps a single copy of this process.
 const config = loadConfig();
+process.env.TZ = config.timezone;
 const videoTranscoder = inspectVideoTranscoder();
 // Frame sampling feeds video descriptions.
 const mediaNeedsFrames = config.media.mode !== "off";
@@ -50,21 +50,17 @@ if (mediaNeedsFrames && !videoTranscoder) {
 const { bot } = config;
 const chatModel = { provider: bot.provider, model: bot.model, thinkingLevel: bot.reasoningEffort, purpose: "bot" };
 const compactionModel = bot.compactionModel ? { ...bot.compactionModel, purpose: "compaction" } : null;
+const extraProviders = [
+	...(bot.decider ? [bot.decider.provider] : []),
+	...(config.semantic ? [config.semantic.provider] : []),
+];
 const sharedModelRuntime = await createSharedModelRuntime(
 	[chatModel, ...(compactionModel ? [compactionModel] : [])],
 	() => createInstalledPiModelRuntime({ cwd: config.configDir }),
+	extraProviders,
 );
-if (config.media.mode === "hybrid") {
-	// Hybrid descriptions send images to the chat model; one without image input would
-	// silently degrade every photo/sticker/video to a bare placeholder, so fail fast.
-	const model = sharedModelRuntime.getModel(bot.provider, bot.model);
-	if (model && !model.input.includes("image"))
-		throw new PiModelConfigurationError("image_input_unsupported", bot.provider, bot.model, "bot");
-}
+const { decider } = preflightBotModels(config, sharedModelRuntime);
 const sharedVisionExecutor = config.media.mode === "hybrid" ? createPiVisionExecutor(sharedModelRuntime, bot) : null;
-if (bot.tools.semantic && !sharedModelRuntime.hasConfiguredAuth(EMBEDDING_PROVIDER))
-	throw new Error(`tools.semantic: Pi provider ${EMBEDDING_PROVIDER} is not authenticated`);
-const decider = bot.decider ? createDecider(sharedModelRuntime, bot.decider, bot.name, config.geminiApiKey) : null;
 const visionScheduler = sharedVisionExecutor ? new VisionScheduler(config.media.concurrency) : null;
 log.info("daemon", "bot_configured", {
 	provider: bot.provider,
@@ -73,11 +69,28 @@ log.info("daemon", "bot_configured", {
 	auth: piAuthSource(sharedModelRuntime, bot.provider),
 	decider: bot.decider ? `${bot.decider.provider}/${bot.decider.model}` : null,
 	compaction: compactionModel ? `${compactionModel.provider}/${compactionModel.model}` : null,
+	semantic: config.semantic ? `${config.semantic.provider}/${config.semantic.model}` : null,
+	timezone: config.timezone,
 });
 // The bot's identity recognizes its own messages and mentions; it also owns the archive's file_ids.
 const api = new BotApi(bot.token);
 const me = await api.getMe();
-const db = openDb(config.dbPath, me.id);
+const db = openDb(config.dbPath);
+const storedChatId = getDaemonState(db, "group_chat_id");
+if (storedChatId == null) {
+	const otherChat = db.prepare("SELECT chat_id FROM messages WHERE chat_id != ? LIMIT 1").get(config.groupChatId) as
+		| { chat_id: number }
+		| undefined;
+	if (otherChat)
+		throw new Error(
+			`state directory already holds another group archive (${otherChat.chat_id}); use a dedicated TG_STATE_DIR`,
+		);
+	setDaemonState(db, "group_chat_id", String(config.groupChatId));
+} else if (storedChatId !== String(config.groupChatId)) {
+	throw new Error(
+		`state directory is bound to group ${storedChatId}, not ${config.groupChatId}; use a dedicated TG_STATE_DIR`,
+	);
+}
 if (getDaemonState(db, "bot_user_id") !== String(me.id)) {
 	// Another token: the previous bot's file_ids and update offset mean nothing to this one.
 	db.exec("DELETE FROM media_file_ids; DELETE FROM daemon_state WHERE key = 'update_offset';");
@@ -87,12 +100,10 @@ setDaemonState(db, "bot_username", me.username);
 const identity = { userId: me.id, username: me.username, name: bot.name };
 log.info("daemon", "bot_identity_ready", { telegram_user_id: me.id, username: me.username });
 const mediaDir = join(config.dataDir, "media");
-const semantic = bot.tools.semantic
-	? new SemanticIndex(db, config.groupChatId, async () => {
-			const auth = await sharedModelRuntime.getAuth(EMBEDDING_PROVIDER);
-			if (!auth?.auth.apiKey) throw new SemanticError("http_4xx");
-			return auth.auth.apiKey;
-		})
+const semantic = config.semantic
+	? new SemanticIndex(db, config.groupChatId, config.semantic, () =>
+			resolveEmbeddingEndpoint(sharedModelRuntime, config.semantic!.provider),
+		)
 	: null;
 const runtime = new BotRuntime(db, bot, config, sharedModelRuntime, {
 	api,
@@ -104,11 +115,13 @@ const runtime = new BotRuntime(db, bot, config, sharedModelRuntime, {
 });
 await runtime.init();
 semantic?.start();
+
+let maintenanceRunning: Promise<void> | null = null;
 async function runRetentionMaintenance(): Promise<void> {
 	const through = await runtime.admittedThrough();
 	const now = Date.now();
 	const totals = { rawUpdates: 0, messageEvents: 0 };
-	while (true) {
+	while (!stopping) {
 		const batch = applyRetention(db, config.retention, through, now);
 		const media = pruneMediaCache(db, mediaDir, now);
 		totals.rawUpdates += batch.rawUpdates;
@@ -119,12 +132,15 @@ async function runRetentionMaintenance(): Promise<void> {
 	if (totals.rawUpdates || totals.messageEvents) log.info("daemon", "retention_pruned", totals);
 	db.exec("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
 }
-const maintenance = () =>
-	void runRetentionMaintenance().catch(() => log.warn("daemon", "retention_failed", { category: "local_failure" }));
+const maintenance = () => {
+	maintenanceRunning ??= runRetentionMaintenance()
+		.catch(() => log.warn("daemon", "retention_failed", { category: "local_failure" }))
+		.finally(() => {
+			maintenanceRunning = null;
+		});
+};
 const retentionTimer = setInterval(maintenance, 24 * 60 * 60 * 1000);
 retentionTimer.unref();
-
-maintenance();
 
 const router = new MessageRouter(db, identity, runtime);
 
@@ -140,14 +156,18 @@ const telegramControlCoordinator = new TelegramControlCoordinator(db, telegramCo
 void publishTelegramControlMenu(api);
 
 const box = runtime.workBox
-	? { busy: () => runtime.tasksBusy(), resetBox: (reason: "weekly") => runtime.resetBox(reason) }
+	? { busy: () => runtime.isBusyForMaintenance(), resetBox: (reason: "weekly") => runtime.resetBox(reason) }
 	: null;
-const runBoxReset = () =>
-	void (box ? runWeeklyBoxReset(db, box) : Promise.resolve()).catch(() =>
-		log.warn("sandbox", "weekly_reset_failed", { category: "local_failure" }),
-	);
-runBoxReset();
+let boxResetRunning: Promise<void> | null = null;
+const runBoxReset = () => {
+	boxResetRunning ??= (box ? runWeeklyBoxReset(db, box) : Promise.resolve())
+		.catch(() => log.warn("sandbox", "weekly_reset_failed", { category: "local_failure" }))
+		.finally(() => {
+			boxResetRunning = null;
+		});
+};
 const boxResetTimer = setInterval(runBoxReset, BOX_RESET_CHECK_MS);
+boxResetTimer.unref();
 
 // Routing and control both run inside the poller's durable handoff: the pending dispatch is
 // only deleted after this handler returns, so a crash before claim/handle replays the update.
@@ -163,12 +183,12 @@ const onMessage = async (result: IngestResult, update: unknown) => {
 		.get(result.chatId, result.messageId) as unknown as MessageRow | null;
 	if (!row) return;
 	const command = parseTelegramControlCommand(update, me.username);
-	if (command) telegramControlCoordinator.dispatch(command);
+	if (command) await telegramControlCoordinator.dispatch(command);
 	else await router.route(result, row);
 };
 const onCallback = async (update: unknown) => {
 	const command = parseTelegramControlCallback(update, config.groupChatId);
-	if (command) telegramControlCoordinator.dispatch(command);
+	if (command) await telegramControlCoordinator.dispatch(command);
 };
 const poller = new Poller(db, api, config.groupChatId, onMessage, onCallback);
 
@@ -187,20 +207,22 @@ async function shutdown(signal: string, exitCode = 0) {
 	poller.stop();
 	clearInterval(retentionTimer);
 	clearInterval(boxResetTimer);
-	await semantic?.stop();
+	await Promise.allSettled([pollerRun]);
+	await telegramControlCoordinator.drain();
+	await Promise.allSettled([maintenanceRunning, boxResetRunning, semantic?.stop()]);
 	await runtime
 		.stop()
 		.catch((error: unknown) => log.warn("daemon", "runtime_stop_failed", { category: errorCategory(error) }));
-	// wait for the poller loops to actually exit; stop() aborts any in-flight long
-	// poll or backoff sleep, so this returns promptly inside the hard shutdown bound
-	await Promise.allSettled([pollerRun]);
-	await telegramControlCoordinator.drain();
+	await sharedModelRuntime.settleCredentialWrites().catch(() => {});
 	db.close();
 	clearTimeout(hardTimer);
 	process.exit(exitCode);
 }
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
 process.on("SIGINT", () => void shutdown("SIGINT"));
+
+maintenance();
+runBoxReset();
 
 log.info("daemon", "ready", { pid: process.pid, group_peer_id: config.groupPeerId });
 // A fatal poller error (revoked token) must still run the graceful shutdown so in-flight turns settle.

@@ -111,7 +111,7 @@ export class TelegramControlCommandService {
 			result = { text: "", callbackNotice: "有管理操作正在执行，请稍后重试。", outcome: "busy" };
 		} else {
 			const run = () => this.execute(command);
-			result = await (command.action.kind === "model" ? this.enqueueMutation(run) : run());
+			result = await (isMutation(command.action) ? this.enqueueMutation(run) : run());
 		}
 		log.info("telegram_control", "command", {
 			command: command.action.kind,
@@ -260,13 +260,14 @@ export class TelegramControlCoordinator {
 		private readonly api: BotApi,
 	) {}
 
-	dispatch(command: ParsedTelegramControlCommand): void {
+	dispatch(command: ParsedTelegramControlCommand): Promise<void> {
 		const work = this.handle(command)
 			.catch(() =>
 				log.warn("telegram_control", "operation_failed", { operation: "dispatch", category: "local_failure" }),
 			)
 			.finally(() => this.pending.delete(work));
 		this.pending.add(work);
+		return work;
 	}
 
 	async drain(): Promise<void> {

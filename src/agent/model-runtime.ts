@@ -5,6 +5,8 @@ import {
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels, type ModelThinkingLevel } from "@earendil-works/pi-ai";
+import { type AppConfig, MIN_COMPACTION_RESERVE } from "../config.ts";
+import { createDecider, type Decider } from "./decider.ts";
 
 export type PiModelDefaults = ReturnType<typeof loadPiModelDefaults>;
 
@@ -25,10 +27,13 @@ export type ConfigurableModelRuntime = Pick<ModelRuntime, "getModel" | "hasConfi
 
 export type PiModelConfigurationCategory =
 	| "runtime_unavailable"
+	| "unknown_provider"
 	| "unknown_model"
 	| "unauthenticated_provider"
 	| "unsupported_reasoning_effort"
-	| "image_input_unsupported";
+	| "image_input_unsupported"
+	| "context_window_too_small"
+	| "compaction_window_too_small";
 
 export interface PiModelSelection {
 	provider: string;
@@ -62,6 +67,43 @@ export function assertBotModelConfigured(bot: PiModelSelection, runtime: Configu
 }
 
 /**
+ * Single preflight shared by the daemon, check-config, and configure: validates the chat model,
+ * compaction model, decider classifier, and semantic embedding provider against Pi's catalog/auth.
+ */
+export function preflightBotModels(config: AppConfig, runtime: ModelRuntime): { decider: Decider | null } {
+	const { bot } = config;
+	assertBotModelConfigured(
+		{ provider: bot.provider, model: bot.model, thinkingLevel: bot.reasoningEffort, purpose: "bot" },
+		runtime,
+	);
+	const chat = runtime.getModel(bot.provider, bot.model)!;
+	if (chat.contextWindow <= MIN_COMPACTION_RESERVE)
+		throw new PiModelConfigurationError("context_window_too_small", bot.provider, bot.model, "bot");
+	if (config.media.mode === "hybrid" && !chat.input.includes("image"))
+		throw new PiModelConfigurationError("image_input_unsupported", bot.provider, bot.model, "bot");
+	if (bot.compactionModel) {
+		assertBotModelConfigured({ ...bot.compactionModel, purpose: "compaction" }, runtime);
+		const summary = runtime.getModel(bot.compactionModel.provider, bot.compactionModel.model)!;
+		if (summary.contextWindow <= bot.compactionThreshold)
+			throw new PiModelConfigurationError(
+				"compaction_window_too_small",
+				bot.compactionModel.provider,
+				bot.compactionModel.model,
+				"compaction",
+			);
+	}
+	if (config.semantic) {
+		const { provider, model } = config.semantic;
+		const definition = runtime.getProvider(provider);
+		if (!definition?.baseUrl) throw new PiModelConfigurationError("unknown_provider", provider, model, "semantic");
+		if (!runtime.hasConfiguredAuth(provider))
+			throw new PiModelConfigurationError("unauthenticated_provider", provider, model, "semantic");
+	}
+	const decider = bot.decider ? createDecider(runtime, bot.decider, bot.name) : null;
+	return { decider };
+}
+
+/**
  * Build the daemon's shared model runtime through Pi's resource loader so user-installed
  * provider extensions participate in the same catalog/auth/cost contract as interactive Pi.
  * Project extensions stay excluded: bot sessions own a fixed cache-visible extension set.
@@ -86,17 +128,18 @@ export async function createInstalledPiModelRuntime(
 	return services.modelRuntime;
 }
 
-/** Create exactly one Pi-owned runtime and preflight every configured bot before Telegram starts. */
+/** Create exactly one Pi-owned runtime and preflight every configured model before Telegram starts. */
 export async function createSharedModelRuntime(
 	bots: readonly PiModelSelection[],
 	create: () => Promise<ModelRuntime> = () => createInstalledPiModelRuntime(),
+	extraProviders: readonly string[] = [],
 ): Promise<ModelRuntime> {
 	let runtime: ModelRuntime;
 	try {
 		runtime = await create();
 		const registered = new Set(runtime.getRegisteredProviderIds());
-		const selectedExtensionProviders = [...new Set(bots.map((bot) => bot.provider))].filter((provider) =>
-			registered.has(provider),
+		const selectedExtensionProviders = [...new Set([...bots.map((bot) => bot.provider), ...extraProviders])].filter(
+			(provider) => registered.has(provider),
 		);
 		if (selectedExtensionProviders.length > 0) {
 			await runtime.refresh({ allowNetwork: true, providers: selectedExtensionProviders });

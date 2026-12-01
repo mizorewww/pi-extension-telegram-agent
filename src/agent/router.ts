@@ -19,6 +19,7 @@ export type TriggerResult =
 export interface RoutingTrigger {
 	chatId: number;
 	messageId: number;
+	fromBot?: boolean;
 }
 
 export interface RoutingRuntime {
@@ -90,7 +91,11 @@ export class MessageRouter {
 		// An edit matters only when it newly addresses the bot.
 		if (result.kind !== "inserted" && !direct) return;
 		const source: TriggerSource = direct ? "direct" : "ambient";
-		const outcome = await this.runtime.trigger(source, { chatId: row.chat_id, messageId: row.message_id });
+		const outcome = await this.runtime.trigger(source, {
+			chatId: row.chat_id,
+			messageId: row.message_id,
+			fromBot: Boolean(row.is_bot),
+		});
 		log.info("routing", "decision", {
 			message_id: row.message_id,
 			reason: direct ?? "ambient",

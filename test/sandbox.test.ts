@@ -37,6 +37,14 @@ test("rootless isolation, mounts and paths stay bounded", async () => {
 		["HOME=/work/.home"],
 	);
 	assert.ok(new WorkBox({ ...CONFIG, network: false }).runArgs().join(" ").includes("--network none"));
+	const isolated = new WorkBox({ ...CONFIG, name: "tg-box-b", timezone: "UTC" });
+	assert.equal(isolated.container, "tg-box-b");
+	assert.equal(isolated.volume, "tg-box-b-work");
+	assert.ok(isolated.runArgs().join(" ").includes("TZ=UTC"));
+	assert.notEqual(
+		new WorkBox(CONFIG).runArgs().join(" "),
+		new WorkBox({ ...CONFIG, network: false }).runArgs().join(" "),
+	);
 	assert.equal(normalizeBoxPath("out/a.png"), "/work/out/a.png");
 	for (const path of ["/etc/passwd", "../etc/passwd", "/work/../etc", "/workx/a", "a\nb"])
 		assert.throws(() => normalizeBoxPath(path), BoxError);

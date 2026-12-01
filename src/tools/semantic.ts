@@ -1,21 +1,15 @@
 // Semantic recall over the group archive. Consecutive messages are cut into closed conversation
-// windows (deterministic, no LLM), embedded once through OpenRouter, and ranked in memory by cosine
-// similarity. Only window text leaves the host; logs carry counts and categories, never content.
+// windows (deterministic, no LLM), embedded once through the configured Pi provider's OpenAI-compatible
+// `/embeddings` endpoint, and ranked in memory by cosine similarity. Only window text leaves the host;
+// logs carry counts and categories, never content.
 
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
+import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { SemanticConfig } from "../config.ts";
+import { sha256Short } from "../agent/prompt.ts";
 import { transaction, type Database } from "../db/db.ts";
 import { errorCategory, log } from "../observability/log.ts";
 
-export const EMBEDDING_MODEL = "qwen/qwen3-embedding-8b";
-/** Pi provider whose stored credential pays for embeddings. */
-export const EMBEDDING_PROVIDER = "openrouter";
-// Qwen3 embeddings are Matryoshka-trained: the first 768 of 4096 dimensions, renormalized, are a valid
-// embedding. Upstreams that ignore `dimensions` are truncated the same way.
-const DIMENSIONS = 768;
-const ENDPOINT = "https://openrouter.ai/api/v1/embeddings";
-// Qwen3-Embedding takes an instruction on queries only; documents are embedded as-is.
-const QUERY_INSTRUCT =
-	"Instruct: Given a description of something said in a group chat, retrieve the chat snippets where it was discussed\nQuery:";
 /** A window closes after this much silence; open windows are not indexed yet. */
 export const WINDOW_GAP_SEC = 30 * 60;
 // Measured on the production archive: 800-char windows (~20 messages) ranked better than 1500 or 3000.
@@ -28,7 +22,17 @@ const SCAN_PAGE = 2_000;
 const INDEX_INTERVAL_MS = 5 * 60_000;
 const REQUEST_TIMEOUT_MS = 60_000;
 
-export type SemanticFailureCategory = "timeout" | "network" | "http_429" | "http_4xx" | "http_5xx" | "invalid_response";
+export type SemanticFailureCategory =
+	| "timeout"
+	| "network"
+	| "auth_unavailable"
+	| "http_400"
+	| "http_401"
+	| "http_403"
+	| "http_429"
+	| "http_4xx"
+	| "http_5xx"
+	| "invalid_response";
 
 export class SemanticError extends Error {
 	constructor(
@@ -52,6 +56,49 @@ export interface SemanticMatch {
 	firstId: number;
 	lastId: number;
 	score: number;
+}
+
+export interface EmbeddingEndpoint {
+	url: string;
+	apiKey?: string;
+	headers?: Record<string, string>;
+}
+
+/** Slice at a UTF-16 code-unit limit without splitting surrogate pairs or leaving lone surrogates. */
+export function truncateWellFormed(value: string, maxUnits: number): string {
+	if (value.length <= maxUnits) return value.toWellFormed();
+	let end = maxUnits;
+	if (end > 0) {
+		const code = value.charCodeAt(end - 1);
+		if (code >= 0xd800 && code <= 0xdbff) end--;
+	}
+	return value.slice(0, end).toWellFormed();
+}
+
+export function semanticIndexKey(config: SemanticConfig): string {
+	const suffix = config.queryPrefix ? `:${sha256Short(config.queryPrefix)}` : "";
+	return `${config.provider}/${config.model}:${config.dimensions}${suffix}`;
+}
+
+export async function resolveEmbeddingEndpoint(
+	runtime: Pick<ModelRuntime, "getProvider" | "getAuth">,
+	providerId: string,
+): Promise<EmbeddingEndpoint> {
+	const provider = runtime.getProvider(providerId);
+	const resolved = await runtime.getAuth(providerId);
+	const baseUrl = (resolved?.auth.baseUrl ?? provider?.baseUrl ?? "").replace(/\/+$/, "");
+	if (!baseUrl) throw new SemanticError("auth_unavailable");
+	const headers: Record<string, string> = {};
+	for (const source of [provider?.headers, resolved?.auth.headers]) {
+		if (!source) continue;
+		for (const [key, value] of Object.entries(source)) {
+			if (value == null) delete headers[key.toLowerCase()];
+			else headers[key.toLowerCase()] = value;
+		}
+	}
+	const apiKey = resolved?.auth.apiKey;
+	if (!apiKey && !headers.authorization) throw new SemanticError("auth_unavailable");
+	return { url: `${baseUrl}/embeddings`, apiKey, headers };
 }
 
 interface ScanRow {
@@ -79,7 +126,7 @@ function line(row: ScanRow): string | null {
 	if (body) parts.push(body);
 	if (parts.length === 0) return null;
 	const name = row.display_name ?? (row.username ? `@${row.username}` : String(row.sender_id ?? "?"));
-	return `${name}: ${parts.join(" ")}`.slice(0, LINE_MAX_CHARS);
+	return truncateWellFormed(`${name}: ${parts.join(" ")}`, LINE_MAX_CHARS);
 }
 
 interface OpenWindow {
@@ -151,19 +198,31 @@ export function closedWindows(
 }
 
 export async function embedTexts(
-	apiKey: string,
+	endpoint: EmbeddingEndpoint,
+	config: Pick<SemanticConfig, "model" | "dimensions" | "queryPrefix">,
 	texts: string[],
 	task: "document" | "query",
 	signal?: AbortSignal,
 ): Promise<Float32Array[]> {
-	const input = task === "query" ? texts.map((text) => QUERY_INSTRUCT + text) : texts;
+	const prefix = task === "query" ? config.queryPrefix : "";
+	const input = texts.map((text) => (prefix + text).toWellFormed());
 	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+	const headers: Record<string, string> = {
+		...endpoint.headers,
+		"content-type": "application/json",
+		...(endpoint.apiKey && !endpoint.headers?.authorization ? { authorization: `Bearer ${endpoint.apiKey}` } : {}),
+	};
 	let response: Response;
 	try {
-		response = await fetch(ENDPOINT, {
+		response = await fetch(endpoint.url, {
 			method: "POST",
-			headers: { "content-type": "application/json", authorization: `Bearer ${apiKey}` },
-			body: JSON.stringify({ model: EMBEDDING_MODEL, input, dimensions: DIMENSIONS, encoding_format: "float" }),
+			headers,
+			body: JSON.stringify({
+				model: config.model,
+				input,
+				dimensions: config.dimensions,
+				encoding_format: "float",
+			}),
 			signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
 		});
 	} catch (error) {
@@ -177,15 +236,27 @@ export async function embedTexts(
 	}
 	if (!response.ok) {
 		await response.body?.cancel();
-		throw new SemanticError(response.status >= 500 ? "http_5xx" : "http_4xx");
+		const code: SemanticFailureCategory =
+			response.status === 400
+				? "http_400"
+				: response.status === 401
+					? "http_401"
+					: response.status === 403
+						? "http_403"
+						: response.status >= 500
+							? "http_5xx"
+							: "http_4xx";
+		throw new SemanticError(code);
 	}
 	const body = (await response.json().catch(() => null)) as {
 		data?: { index?: unknown; embedding?: unknown }[];
 	} | null;
+	const dims = config.dimensions;
 	const vectors: (Float32Array | undefined)[] = new Array(texts.length);
 	for (const { index, embedding } of body?.data ?? []) {
-		if (typeof index !== "number" || !Array.isArray(embedding) || embedding.length < DIMENSIONS) continue;
-		vectors[index] = Float32Array.from((embedding as number[]).slice(0, DIMENSIONS));
+		if (typeof index !== "number" || index < 0 || index >= texts.length) continue;
+		if (!Array.isArray(embedding) || embedding.length < dims) continue;
+		vectors[index] = Float32Array.from((embedding as number[]).slice(0, dims));
 	}
 	if (body?.data?.length !== texts.length || vectors.some((v) => v == null))
 		throw new SemanticError("invalid_response");
@@ -210,13 +281,17 @@ export class SemanticIndex {
 	private timer: NodeJS.Timeout | null = null;
 	private running: Promise<void> | null = null;
 	private readonly stopper = new AbortController();
+	private readonly indexKey: string;
 
 	constructor(
 		private readonly db: Database,
 		private readonly chatId: number,
-		/** Read per request so a credential rotated in Pi's auth store takes effect without a restart. */
-		private readonly apiKey: () => Promise<string>,
-	) {}
+		private readonly config: SemanticConfig,
+		/** Resolved per request so rotated credentials or updated provider config in Pi apply immediately. */
+		private readonly endpoint: () => Promise<EmbeddingEndpoint>,
+	) {
+		this.indexKey = semanticIndexKey(config);
+	}
 
 	start(): void {
 		const tick = () => {
@@ -249,14 +324,15 @@ export class SemanticIndex {
 		candidate: ((firstId: number, lastId: number) => boolean) | null,
 		signal?: AbortSignal,
 	): Promise<SemanticMatch[]> {
-		const [q] = await embedTexts(await this.apiKey(), [query], "query", signal);
+		const [q] = await embedTexts(await this.endpoint(), this.config, [query], "query", signal);
 		this.load();
+		const dims = this.config.dimensions;
 		const scored: SemanticMatch[] = [];
 		for (let i = 0; i < this.firstIds.length; i++) {
 			if (candidate && !candidate(this.firstIds[i]!, this.lastIds[i]!)) continue;
 			let dot = 0;
-			const base = i * DIMENSIONS;
-			for (let d = 0; d < DIMENSIONS; d++) dot += q![d]! * this.vectors[base + d]!;
+			const base = i * dims;
+			for (let d = 0; d < dims; d++) dot += q![d]! * this.vectors[base + d]!;
 			scored.push({ firstId: this.firstIds[i]!, lastId: this.lastIds[i]!, score: dot });
 		}
 		return scored.sort((a, b) => b.score - a.score).slice(0, limit);
@@ -270,31 +346,47 @@ export class SemanticIndex {
 
 	private load(): void {
 		if (this.loaded) return;
-		this.loaded = true;
-		// A model change makes old vectors incomparable; drop them and re-index.
-		this.db.prepare("DELETE FROM message_chunks WHERE chat_id = ? AND model != ?").run(this.chatId, EMBEDDING_MODEL);
-		const rows = this.db
+		const dims = this.config.dimensions;
+		const expectedBytes = dims * 4;
+		// Any change to provider, model, dimensions or query prefix invalidates incomparable vectors.
+		this.db
+			.prepare("DELETE FROM message_chunks WHERE chat_id = ? AND (model != ? OR length(embedding) != ?)")
+			.run(this.chatId, this.indexKey, expectedBytes);
+		const { count } = this.db
+			.prepare("SELECT COUNT(*) AS count FROM message_chunks WHERE chat_id = ?")
+			.get(this.chatId) as { count: number };
+		const vectors = new Float32Array(count * dims);
+		const firstIds: number[] = [];
+		const lastIds: number[] = [];
+		const iter = this.db
 			.prepare("SELECT first_id, last_id, embedding FROM message_chunks WHERE chat_id = ? ORDER BY first_id")
-			.all(this.chatId) as { first_id: number; last_id: number; embedding: Uint8Array }[];
-		this.append(
-			rows.map((row) => ({
-				firstId: row.first_id,
-				lastId: row.last_id,
-				vector: new Float32Array(row.embedding.slice().buffer),
-			})),
-		);
+			.iterate(this.chatId) as IterableIterator<{ first_id: number; last_id: number; embedding: Uint8Array }>;
+		let offset = 0;
+		for (const row of iter) {
+			if (row.embedding.byteLength !== expectedBytes) continue;
+			const view = new Float32Array(row.embedding.buffer, row.embedding.byteOffset, dims);
+			vectors.set(view, offset);
+			firstIds.push(row.first_id);
+			lastIds.push(row.last_id);
+			offset += dims;
+		}
+		this.vectors = vectors;
+		this.firstIds = firstIds;
+		this.lastIds = lastIds;
+		this.loaded = true;
 	}
 
 	private append(rows: { firstId: number; lastId: number; vector: Float32Array }[]): void {
-		const used = this.firstIds.length * DIMENSIONS;
-		const needed = used + rows.length * DIMENSIONS;
+		const dims = this.config.dimensions;
+		const used = this.firstIds.length * dims;
+		const needed = used + rows.length * dims;
 		if (needed > this.vectors.length) {
 			const next = new Float32Array(Math.max(needed, this.vectors.length * 2));
 			next.set(this.vectors.subarray(0, used));
 			this.vectors = next;
 		}
 		rows.forEach((row, i) => {
-			this.vectors.set(row.vector, used + i * DIMENSIONS);
+			this.vectors.set(row.vector, used + i * dims);
 			this.firstIds.push(row.firstId);
 			this.lastIds.push(row.lastId);
 		});
@@ -306,30 +398,33 @@ export class SemanticIndex {
 			"INSERT INTO message_chunks (chat_id, first_id, last_id, model, embedding) VALUES (?, ?, ?, ?, ?)",
 		);
 		let total = 0;
-		while (!this.stopper.signal.aborted) {
-			const now = Math.floor(Date.now() / 1000);
-			const windows = closedWindows(this.db, this.chatId, this.indexedThrough() ?? 0, now, BATCH_SIZE);
-			if (windows.length === 0) break;
-			const texts = windows.map((w) => w.text);
-			let vectors: Float32Array[];
-			try {
-				vectors = await embedTexts(await this.apiKey(), texts, "document", this.stopper.signal);
-			} catch (error) {
-				if (!(error instanceof SemanticError && error.category === "http_429")) throw error;
-				const wait = error.retryAfterMs ?? DEFAULT_RETRY_MS;
-				log.info("semantic_index", "rate_limited", { retry_ms: wait });
-				await sleep(wait, undefined, { signal: this.stopper.signal });
-				continue;
+		try {
+			while (!this.stopper.signal.aborted) {
+				const now = Math.floor(Date.now() / 1000);
+				const windows = closedWindows(this.db, this.chatId, this.indexedThrough() ?? 0, now, BATCH_SIZE);
+				if (windows.length === 0) break;
+				const texts = windows.map((w) => w.text);
+				let vectors: Float32Array[];
+				try {
+					vectors = await embedTexts(await this.endpoint(), this.config, texts, "document", this.stopper.signal);
+				} catch (error) {
+					if (!(error instanceof SemanticError && error.category === "http_429")) throw error;
+					const wait = error.retryAfterMs ?? DEFAULT_RETRY_MS;
+					log.info("semantic_index", "rate_limited", { retry_ms: wait });
+					await sleep(wait, undefined, { signal: this.stopper.signal });
+					continue;
+				}
+				transaction(this.db, () => {
+					for (const [i, w] of windows.entries())
+						insert.run(this.chatId, w.firstId, w.lastId, this.indexKey, new Uint8Array(vectors[i]!.buffer));
+				});
+				this.append(windows.map((w, i) => ({ firstId: w.firstId, lastId: w.lastId, vector: vectors[i]! })));
+				total += windows.length;
+				await setImmediate();
 			}
-			transaction(this.db, () => {
-				for (const [i, w] of windows.entries())
-					insert.run(this.chatId, w.firstId, w.lastId, EMBEDDING_MODEL, new Uint8Array(vectors[i]!.buffer));
-			});
-			this.append(windows.map((w, i) => ({ firstId: w.firstId, lastId: w.lastId, vector: vectors[i]! })));
-			total += windows.length;
-			await setImmediate();
+		} finally {
+			if (total > 0)
+				log.info("semantic_index", "windows_indexed", { windows: total, indexed_windows: this.firstIds.length });
 		}
-		if (total > 0)
-			log.info("semantic_index", "windows_indexed", { windows: total, indexed_windows: this.firstIds.length });
 	}
 }

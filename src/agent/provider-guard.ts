@@ -1,6 +1,13 @@
 /** Pi owns retries; Chord bounds a provider that ignores cancellation or never closes its stream. */
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import { lazyStream, type Api, type AssistantMessageEventStream, type Model, type Models } from "@earendil-works/pi-ai";
+import {
+	clampThinkingLevel,
+	lazyStream,
+	type Api,
+	type AssistantMessageEventStream,
+	type Model,
+	type Models,
+} from "@earendil-works/pi-ai";
 
 /** Pi's overflow classifier recognizes request_too_large, but not a proxy's HTML HTTP 413. */
 function normalizeSizeError(message: string): string {
@@ -63,15 +70,20 @@ export function guardProviderCall(
 	);
 }
 
+export interface GuardModelsOptions {
+	timeoutMs: number;
+	/** Only the chat model's planning window is clamped; summary/subtask models keep their catalog window. */
+	mainModel?: { provider: string; id: string };
+	contextWindow?: number;
+	summaryModel?: Model<Api>;
+}
+
 /**
  * Guard both generation and native compaction while keeping Pi's catalog, auth and routing untouched. Generation
  * streams; Pi's compaction summarizer is the harness's only `completeSimple` caller, so `summaryModel` replaces the
- * chat model there and nowhere else.
+ * chat model there with sanitized reasoning and output bounds.
  */
-export function guardModels(
-	models: Models,
-	getOptions: () => { timeoutMs: number; contextWindow?: number; summaryModel?: Model<Api> },
-): Models {
+export function guardModels(models: Models, getOptions: () => GuardModelsOptions): Models {
 	const stream: Models["streamSimple"] = (model, context, options) =>
 		guardProviderCall(
 			(signal) => models.streamSimple(model, context, { ...options, signal }),
@@ -84,13 +96,25 @@ export function guardModels(
 			if (property === "getModel")
 				return (...args: Parameters<Models["getModel"]>) => {
 					const model = models.getModel(...args);
-					const limit = getOptions().contextWindow;
-					return model && limit != null ? { ...model, contextWindow: Math.min(model.contextWindow, limit) } : model;
+					const { mainModel, contextWindow: limit } = getOptions();
+					const clamp =
+						model &&
+						limit != null &&
+						(!mainModel || (model.provider === mainModel.provider && model.id === mainModel.id));
+					return clamp ? { ...model, contextWindow: Math.min(model.contextWindow, limit) } : model;
 				};
 			if (property === "streamSimple") return stream;
 			if (property === "completeSimple")
-				return (...[model, ...rest]: Parameters<typeof stream>) =>
-					stream(getOptions().summaryModel ?? model, ...rest).result();
+				return (...[model, context, options]: Parameters<typeof stream>) => {
+					const summary = getOptions().summaryModel;
+					if (!summary) return stream(model, context, options).result();
+					const effort = clampThinkingLevel(summary, "off");
+					return stream(summary, context, {
+						...options,
+						reasoning: effort === "off" ? undefined : effort,
+						maxTokens: options?.maxTokens != null ? Math.min(options.maxTokens, summary.maxTokens) : summary.maxTokens,
+					}).result();
+				};
 			const value = Reflect.get(target, property, target);
 			return typeof value === "function" ? value.bind(target) : value;
 		},

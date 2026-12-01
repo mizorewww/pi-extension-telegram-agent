@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 // Installation preflight: local configuration/catalog/auth checks, never a generation or Telegram request.
 import { parseArgs } from "node:util";
-import { ConfigError, configDirectory, loadConfig, MIN_COMPACTION_RESERVE } from "../src/config.ts";
+import { ConfigError, configDirectory, loadConfig } from "../src/config.ts";
 import {
-	assertBotModelConfigured,
 	createInstalledPiModelRuntime,
 	PiModelConfigurationError,
+	preflightBotModels,
 } from "../src/agent/model-runtime.ts";
-import { createDecider } from "../src/agent/decider.ts";
 
 export async function main(args = process.argv.slice(2), configDir = configDirectory()): Promise<number> {
 	let category = "invalid_arguments";
@@ -26,18 +25,7 @@ export async function main(args = process.argv.slice(2), configDir = configDirec
 			category = "runtime_unavailable";
 			// Pi restores its local catalog and credentials. No explicit network refresh is needed here.
 			const runtime = await createInstalledPiModelRuntime({ cwd: config.configDir });
-			const { bot } = config;
-			assertBotModelConfigured({ ...bot, thinkingLevel: bot.reasoningEffort }, runtime);
-			if (runtime.getModel(bot.provider, bot.model)!.contextWindow <= MIN_COMPACTION_RESERVE) {
-				category = "context_window_too_small";
-				throw new Error();
-			}
-			if (config.media.mode === "hybrid" && !runtime.getModel(bot.provider, bot.model)!.input.includes("image"))
-				throw new PiModelConfigurationError("image_input_unsupported", bot.provider, bot.model);
-			if (bot.decider) {
-				category = "decider_unavailable";
-				createDecider(runtime, bot.decider, bot.name, config.geminiApiKey);
-			}
+			preflightBotModels(config, runtime);
 		}
 		process.stdout.write(
 			`${JSON.stringify({ ok: true, bot: config.bot.name, models_checked: values.models === true })}\n`,

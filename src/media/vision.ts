@@ -2,7 +2,7 @@
 import type { Database } from "../db/db.ts";
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
-import { contentText, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, contentText, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import type { BotApi } from "../telegram/api.ts";
 import type { BotConfig } from "../config.ts";
 import { classifyPiProviderFailure, type PiProviderFailureCategory } from "../agent/model-runtime.ts";
@@ -56,7 +56,7 @@ export function createPiVisionExecutor(
 		model: () => `${bot.provider}/${bot.model}`,
 		async describe(input) {
 			const model = runtime.getModel(bot.provider, bot.model)!;
-			const effort = bot.reasoningEffort;
+			const effort = clampThinkingLevel(model, "off");
 			const prompt =
 				input.kind === "video"
 					? input.videoSticker
@@ -82,7 +82,7 @@ export function createPiVisionExecutor(
 						{ messages: [{ role: "user", content, timestamp: Date.now() }] },
 						{
 							cacheRetention: "none",
-							maxTokens: VISION_MAX_OUTPUT_TOKENS,
+							maxTokens: effort === "off" ? VISION_MAX_OUTPUT_TOKENS : Math.min(model.maxTokens, 1024),
 							maxRetries: 0,
 							reasoning: effort === "off" ? undefined : effort,
 							timeoutMs: VISION_TIMEOUT_MS,

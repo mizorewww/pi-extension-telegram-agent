@@ -19,7 +19,7 @@ if (spawnSync("systemctl", ["is-active", "--quiet", "telegram-agent"]).status ==
 	throw new Error("stop telegram-agent first: it shares Pi storage and the bot token");
 const api = new BotApi(bot.token);
 const me = await api.getMe();
-const db = openDb(config.dbPath, me.id);
+const db = openDb(config.dbPath);
 let runtime: BotRuntime | undefined;
 try {
 	const row = groupMessage(db, config.groupChatId, messageId);

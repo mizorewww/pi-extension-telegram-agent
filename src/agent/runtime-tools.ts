@@ -51,7 +51,7 @@ export interface BotRuntimeToolHost {
 	api: BotApi;
 	videoTranscoder: boolean;
 	box: WorkBox | null;
-	/** Present when tools.semantic is on; tg_messages then offers semantic recall. */
+	/** Present when semantic recall is configured; tg_messages then offers semantic search. */
 	semantic?: SemanticIndex;
 	harness(): Harness;
 	conversation(): Conversation;
@@ -204,6 +204,8 @@ export async function buildBotRuntimeTools(
 			defineTool({
 				...CODEMODE_TOOL_DEFS[2],
 				callers: ["model", "tools"],
+				executionMode: "sequential",
+				replay: "unsafe",
 				execute: async () => {
 					await host.resetBox("tool");
 					return structured({ reset: true });

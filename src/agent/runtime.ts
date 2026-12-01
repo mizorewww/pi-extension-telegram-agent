@@ -19,7 +19,7 @@ import {
 	type EntryRecord,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import type { AppConfig, BotConfig } from "../config.ts";
+import { type AppConfig, type BotConfig, MIN_COMPACTION_RESERVE } from "../config.ts";
 import type { Database } from "../db/db.ts";
 import {
 	groupMessage,
@@ -39,7 +39,7 @@ import { prepareMediaImages } from "../media/prepare-images.ts";
 import { ensureVision, type VisionExecutor } from "../media/vision.ts";
 import type { VisionScheduler } from "../media/vision-scheduler.ts";
 import type { SemanticIndex } from "../tools/semantic.ts";
-import { log } from "../observability/log.ts";
+import { errorCategory, log } from "../observability/log.ts";
 import type { ContextComposition, RuntimeControlSnapshot } from "../observability/status.ts";
 import { WorkBox } from "../sandbox/box.ts";
 import type { TaskManager } from "../tasks/manager.ts";
@@ -116,7 +116,7 @@ function pendingInput(pending: Record<string, string>, budget: number) {
 	return { text, required };
 }
 const metadata = (entry: EntryRecord) =>
-	entry.data as { messageId?: number; required?: number[]; phase?: string } | undefined;
+	entry.data as { messageId?: number; required?: number[]; phase?: string; stickerNote?: string } | undefined;
 
 export class BotRuntime {
 	private harness!: Harness;
@@ -125,7 +125,6 @@ export class BotRuntime {
 	private persona = "";
 	private prompt = "";
 	private toolFingerprint = "";
-	private toolTokens = 0;
 	/** Provider prompt tokens per locally estimated token, measured on the latest main request. */
 	private tokenScale: number | null = null;
 	private requestEstimate = 0;
@@ -135,6 +134,7 @@ export class BotRuntime {
 	/** The newest ambient message still waiting for a decision. */
 	private ambientPending: RoutingTrigger | null = null;
 	private deciding = false;
+	private cronRunning: Promise<void> | null = null;
 	private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
 	private cronTimer: ReturnType<typeof setInterval> | null = null;
 	private lastCompact: RuntimeControlSnapshot["lastCompact"] = null;
@@ -161,7 +161,8 @@ export class BotRuntime {
 	}
 
 	async init(): Promise<void> {
-		if (this.contextWindow() <= 16_384) throw new Error("main model context window must exceed 16384 tokens");
+		if (this.contextWindow() <= MIN_COMPACTION_RESERVE)
+			throw new Error("main model context window must exceed 16384 tokens");
 		await this.workBox?.ensure();
 		await ensureStickerCatalog(this.db, this.deps.api, this.bot.stickerSets);
 		this.reactions = await this.deps.api
@@ -199,10 +200,16 @@ export class BotRuntime {
 						},
 						afterResponse: (message, api) => {
 							if (api.conversationId !== this.conversation.id) return;
-							if (message.stopReason === "error" || message.stopReason === "aborted") this.typing.stop();
-							else if (this.requestEstimate)
-								this.tokenScale =
-									(message.usage.input + message.usage.cacheRead + message.usage.cacheWrite) / this.requestEstimate;
+							if (message.stopReason === "error" || message.stopReason === "aborted") {
+								this.typing.stop();
+								this.completedAt = Date.now();
+								this.wakeAmbient();
+							} else if (this.requestEstimate > 0) {
+								const reported = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+								const scale = reported / this.requestEstimate;
+								// Ignore proxies that report only uncached delta tokens (e.g. cacheRead=0 with <25% of context).
+								if (scale >= 0.25 && scale <= 4) this.tokenScale = scale;
+							}
 							log.info("agent", "response", {
 								outcome: message.stopReason,
 								input_tokens: message.usage.input,
@@ -231,6 +238,7 @@ export class BotRuntime {
 			{
 				models: guardModels(this.models, () => ({
 					timeoutMs: this.bot.providerTimeoutMs,
+					mainModel: { provider: this.bot.provider, id: this.bot.model },
 					contextWindow: this.contextWindow(),
 					summaryModel: this.bot.compactionModel
 						? this.models.getModel(this.bot.compactionModel.provider, this.bot.compactionModel.model)
@@ -243,15 +251,23 @@ export class BotRuntime {
 					retry: { enabled: this.bot.providerRetries > 0, maxRetries: this.bot.providerRetries, baseDelayMs: 10_000 },
 					compaction: {
 						enabled: true,
-						reserveTokens: 16_384,
-						keepRecentTokens: Math.min(this.bot.compactionKeepRecent, Math.floor((this.contextWindow() - 16_384) / 2)),
+						reserveTokens: MIN_COMPACTION_RESERVE,
+						keepRecentTokens: Math.min(
+							this.bot.compactionKeepRecent,
+							Math.floor((this.displayContextWindow() - MIN_COMPACTION_RESERVE) / 2),
+						),
 						backgroundTokens: 0,
 					},
 					afterFailedRun: "continue",
 					steeringMode: "all",
 					followUpMode: "all",
 				}),
-				onReport: () => log.error("agent", "pi_runtime_failure"),
+				onReport: (report) =>
+					log.error("agent", "pi_runtime_failure", {
+						kind: report.kind,
+						...("extension" in report && report.extension ? { extension: report.extension } : {}),
+						category: errorCategory(report.error),
+					}),
 			},
 			context,
 		);
@@ -271,14 +287,19 @@ export class BotRuntime {
 				.map(({ tool }) => [tool.name, tool.description, tool.parameters]),
 		);
 		this.toolFingerprint = sha256Short(toolDeclarations);
-		this.toolTokens = estimateTextTokens(toolDeclarations);
 		const fingerprint = this.contextFingerprint(this.bot);
 		const state = (await this.state())!;
 		if (state.fingerprint && state.fingerprint !== fingerprint) await this.reset(false);
 		await this.configureModel(this.bot);
 		this.harness.resume();
 		if (this.bot.tools.send) {
-			const tick = () => tickCrons(this.db, (job) => this.fireCron(job));
+			const tick = () => {
+				this.cronRunning ??= tickCrons(this.db, (job) => this.fireCron(job))
+					.catch((error: unknown) => log.warn("cron", "tick_failed", { category: errorCategory(error) }))
+					.finally(() => {
+						this.cronRunning = null;
+					});
+			};
 			tick();
 			this.cronTimer = setInterval(tick, 15_000);
 			this.cronTimer.unref();
@@ -299,18 +320,20 @@ export class BotRuntime {
 	private state() {
 		return this.harness.snapshot(TelegramState, this.conversation.id, context);
 	}
-	private contextWindow() {
+	private displayContextWindow() {
 		return Math.min(
 			this.models.getModel(this.bot.provider, this.bot.model)?.contextWindow ?? this.config.contextWindow,
 			this.config.contextWindow,
-			this.bot.compactionThreshold + 16_384,
 		);
+	}
+	private contextWindow() {
+		return Math.min(this.displayContextWindow(), this.bot.compactionThreshold + MIN_COMPACTION_RESERVE);
 	}
 	private contextFingerprint(selection: ModelControlSelection): string {
 		return sha256Short(
 			JSON.stringify([
 				CACHE_SCHEMA_VERSION,
-				"pi-1.5.2",
+				"pi-1.7.0",
 				selection.provider,
 				selection.model,
 				selection.reasoningEffort,
@@ -318,8 +341,6 @@ export class BotRuntime {
 				this.bot.cacheRetention,
 				this.config.media.mode,
 				this.bot.tools,
-				this.config.tasks,
-				this.config.sandbox,
 				this.prompt,
 				this.toolFingerprint,
 			]),
@@ -346,6 +367,12 @@ export class BotRuntime {
 		if (this.changing || live?.run) return "busy";
 		if (live?.compactions?.length) return "compacting";
 		return Date.now() - this.completedAt < this.bot.cooldownMs ? "cooldown" : "idle";
+	}
+
+	async isBusyForMaintenance(): Promise<boolean> {
+		if (this.stopping || this.changing || (await this.tasksBusy())) return true;
+		const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
+		return Boolean(live?.run || live?.compactions?.length);
 	}
 
 	/** Re-judge the newest ambient message once the turn or the cooldown it waited for is over. */
@@ -376,7 +403,7 @@ export class BotRuntime {
 			}
 			return status === "cooldown" ? "skipped_cooldown" : "skipped_busy";
 		}
-		if (!this.deps.decider) return null;
+		if (!this.deps.decider) return trigger.fromBot ? "declined" : null;
 		this.deciding = true;
 		let probability: number | null;
 		try {
@@ -385,8 +412,15 @@ export class BotRuntime {
 			this.deciding = false;
 		}
 		log.info("routing", "decider", { message_id: trigger.messageId, probability });
-		// A failed decision answers like no decider at all: the message gets its turn.
-		if (probability == null || probability >= this.bot.decider!.threshold) return null;
+		// Never fail-open on another bot's message: classifier outages must not start bot-to-bot loops.
+		if (probability == null) {
+			if (trigger.fromBot) {
+				this.wakeAmbient();
+				return "declined";
+			}
+			return null;
+		}
+		if (probability >= this.bot.decider!.threshold) return null;
 		// Messages that arrived during the decision were not part of the slice.
 		this.wakeAmbient();
 		return "declined";
@@ -425,10 +459,10 @@ export class BotRuntime {
 			.slice(-DECIDER_MAX_MEDIA);
 		if (wanted.length === 0) return [];
 		const signal = AbortSignal.timeout(DECIDER_MEDIA_WAIT_MS);
+		// Do not pass the 3s signal into shared `prepareMediaImages` deduplication, or a slow decider wait would abort `ensureVision`.
 		const options = {
 			cacheDir: join(this.config.dataDir, "media"),
 			videoTranscoder: this.deps.videoTranscoder,
-			signal,
 		};
 		const late = new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true }));
 		const settled = await Promise.all(
@@ -519,7 +553,7 @@ export class BotRuntime {
 				),
 				Math.min(MAX_MESSAGE_CHARS, MAX_INPUT_CHARS - content.length),
 			);
-			await this.conversation.submit(tx, {
+			await this.conversation.admit(tx, {
 				type: "input",
 				requestId,
 				content,
@@ -642,21 +676,22 @@ export class BotRuntime {
 		)
 			return;
 		const pending = pendingInput((await this.state())!.pending, MAX_INPUT_CHARS - REPLY_RECOVERY_PROMPT.length - 1);
-		if (pending.text) return { continue: `${REPLY_RECOVERY_PROMPT}\n${pending.text}` };
+		if (pending.text) return { kind: "continue" as const, continue: `${REPLY_RECOVERY_PROMPT}\n${pending.text}` };
 	}
 
 	async controlSnapshot(): Promise<RuntimeControlSnapshot> {
 		const state = (await this.state())!;
 		const view = await this.conversation.context(context);
+		const composed = this.contextComposition(view.entries);
 		return {
 			state: await this.samplingState(),
 			epoch: state.epoch,
 			provider: this.bot.provider,
 			model: this.bot.model,
 			reasoningEffort: this.bot.reasoningEffort,
-			contextWindow: this.contextWindow(),
-			currentContextTokens: estimateContextTokens(view.messages).tokens,
-			context: this.contextComposition(view.entries),
+			contextWindow: this.displayContextWindow(),
+			currentContextTokens: Math.max(estimateContextTokens(view.messages).tokens, total(composed)),
+			context: composed,
 			cooldownMs: this.bot.cooldownMs,
 			decider: this.bot.decider,
 			lastCompact: this.lastCompact,
@@ -677,14 +712,25 @@ export class BotRuntime {
 	}
 
 	private estimateComposition(entries: readonly EntryRecord[]): ContextComposition {
-		const parts: ContextComposition = { system: 0, tools: this.toolTokens, summary: 0, messages: 0 };
-		for (const entry of entries)
+		const parts: ContextComposition = { system: 0, tools: 0, summary: 0, messages: 0 };
+		for (const entry of entries) {
 			for (const message of entry.model ?? []) {
 				const tokens = estimateMessageTokens(message);
-				if (message.role === "system") parts.system += tokens;
-				else if (entry.kind === "pi.compaction") parts.summary += tokens;
-				else parts.messages += tokens;
+				if (message.role === "system") {
+					const toolTokens =
+						(message.toolsAdded?.length ? estimateTextTokens(JSON.stringify(message.toolsAdded)) : 0) +
+						(message.toolsRemoved?.length ? estimateTextTokens(JSON.stringify(message.toolsRemoved)) : 0);
+					parts.tools += toolTokens;
+					parts.system += Math.max(0, tokens - toolTokens);
+				} else if (entry.kind === "pi.compaction") {
+					parts.summary += tokens;
+				} else {
+					parts.messages += tokens;
+				}
 			}
+			const stickerNote = metadata(entry)?.stickerNote;
+			if (entry.kind === "telegram.input" && stickerNote) parts.messages += estimateTextTokens(stickerNote);
+		}
 		return parts;
 	}
 
@@ -749,10 +795,13 @@ export class BotRuntime {
 		if (this.changing) return { ok: false, code: "busy" };
 		const model = this.models.getModel(provider, modelId);
 		if (!model) return { ok: false, code: "unknown_model" };
-		if (model.contextWindow <= 16_384) return { ok: false, code: "context_window_too_small" };
+		if (model.contextWindow <= MIN_COMPACTION_RESERVE) return { ok: false, code: "context_window_too_small" };
 		if (!this.models.hasConfiguredAuth(provider)) return { ok: false, code: "unauthenticated_provider" };
 		if (this.config.media.mode === "hybrid" && !model.input.includes("image"))
 			return { ok: false, code: "image_input_unsupported" };
+		if (provider === this.bot.provider && modelId === this.bot.model) {
+			return { ok: true, epoch: (await this.state())!.epoch, reasoningEffort: this.bot.reasoningEffort };
+		}
 		const selection = {
 			provider,
 			model: modelId,
@@ -784,10 +833,10 @@ export class BotRuntime {
 		}
 	}
 
-	private fireCron(job: CronJob): boolean {
+	private async fireCron(job: CronJob): Promise<boolean> {
 		if (this.stopping || this.changing) return false;
-		void this.conversation
-			.submit(
+		try {
+			await this.conversation.submit(
 				{
 					type: "input",
 					requestId: `cron:${job.id}:${job.next}`,
@@ -795,9 +844,12 @@ export class BotRuntime {
 					content: `[系统] [cron ${job.id} · ${job.schedule}] ${job.prompt}`,
 				},
 				context,
-			)
-			.catch(() => log.warn("cron", "fire_failed", { category: "local_failure" }));
-		return true;
+			);
+			return true;
+		} catch {
+			log.warn("cron", "fire_failed", { category: "local_failure" });
+			return false;
+		}
 	}
 	async taskStatusForControl(): Promise<string | null> {
 		const crons = this.bot.tools.send ? describeCrons(this.db) : "";
@@ -845,6 +897,7 @@ export class BotRuntime {
 		this.typing.stop();
 		if (this.cronTimer) clearInterval(this.cronTimer);
 		if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
+		await this.cronRunning;
 		try {
 			await this.harness?.close(context);
 		} finally {

@@ -1,26 +1,34 @@
 #!/usr/bin/env bash
 set -euo pipefail
 action=${1:-status}
+config_dir=${TG_CONFIG_DIR:-/etc/pi-telegram-agent}
+state_dir=${TG_STATE_DIR:-/var/lib/pi-telegram-agent}
+as_service() {
+  runuser -u pi-telegram-agent -- env HOME="$state_dir" \
+    TG_CONFIG_DIR="$config_dir" TG_STATE_DIR="$state_dir" \
+    PI_CODING_AGENT_DIR="$state_dir/pi-agent" \
+    PATH=/opt/pi-telegram-agent/node/bin:/usr/local/bin:/usr/bin:/bin \
+    /opt/pi-telegram-agent/node/bin/node "$@"
+}
 case $action in
   start|stop|restart|status) exec systemctl "$action" telegram-agent.service ;;
-  logs) exec tail -n 100 -F /var/lib/pi-telegram-agent/daemon.log ;;
+  logs) exec tail -n 100 -F "$state_dir/daemon.log" ;;
   configure)
     [[ $(id -u) == 0 ]] || { echo 'Use sudo to configure the service.' >&2; exit 1; }
     shift
-    version=$(/opt/pi-telegram-agent/node/bin/node -p 'require("/opt/pi-telegram-agent/current/package.json").version')
-    exec bash /opt/pi-telegram-agent/current/deploy/install.sh "v$version" "$@"
+    if [[ ${1:-} == v* ]]; then
+      exec bash /opt/pi-telegram-agent/current/deploy/install.sh "$@"
+    fi
+    as_service /opt/pi-telegram-agent/current/deploy/configure.mjs "$@" </dev/tty >/dev/tty
+    as_service /opt/pi-telegram-agent/current/dist/scripts/check-config.js --models
+    exec systemctl restart telegram-agent.service
     ;;
   debug|check)
     [[ $(id -u) == 0 ]] || { echo 'Use sudo for private service state.' >&2; exit 1; }
     action=$1; shift
     script=debug-report
     [[ $action == check ]] && script=check-config
-    entry="dist/scripts/$script.js"
-    runuser -u pi-telegram-agent -- env HOME=/var/lib/pi-telegram-agent \
-      TG_CONFIG_DIR=/etc/pi-telegram-agent TG_STATE_DIR=/var/lib/pi-telegram-agent \
-      PI_CODING_AGENT_DIR=/var/lib/pi-telegram-agent/pi-agent \
-      PATH=/opt/pi-telegram-agent/node/bin:/usr/local/bin:/usr/bin:/bin \
-      /opt/pi-telegram-agent/node/bin/node "/opt/pi-telegram-agent/current/$entry" "$@"
+    as_service "/opt/pi-telegram-agent/current/dist/scripts/$script.js" "$@"
     ;;
   *) echo 'Usage: telegram-agent {status|start|stop|restart|logs|debug|check|configure}' >&2; exit 2 ;;
 esac

@@ -12,22 +12,25 @@ import { compile } from "@earendil-works/pi-schema";
 import {
 	configDirectory,
 	configSchema,
+	DEFAULT_BOX_IMAGE,
+	DEFAULT_SEMANTIC_DIMENSIONS,
 	loadConfig,
 	loadConfigSource,
-	parseEnvFile,
 	MIN_COMPACTION_RESERVE,
+	parseEnvFile,
 } from "../dist/src/config.js";
 import {
-	assertBotModelConfigured,
 	createInstalledPiModelRuntime,
 	loadPiModelDefaults,
+	preflightBotModels,
 } from "../dist/src/agent/model-runtime.js";
-import { createDecider, DEFAULT_DECIDER_THRESHOLD, GEMINI_DECIDER_PROVIDER } from "../dist/src/agent/decider.js";
+import { DEFAULT_DECIDER_MODEL, DEFAULT_DECIDER_THRESHOLD } from "../dist/src/agent/decider.js";
 
 const directory = configDirectory(),
 	configPath = join(directory, "telegram.config.ts");
 const properties = configSchema.properties;
 const defaults = {
+	timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
 	reasoning_effort: "off",
 	cache_retention: "short",
 	context_window: 65536,
@@ -40,6 +43,7 @@ const defaults = {
 	message_event_retention_days: 365,
 };
 const labels = {
+	timezone: "时区（IANA，例如 Asia/Singapore 或 UTC）",
 	reasoning_effort: "思考强度",
 	cache_retention: "提示缓存保留（none/short/long）",
 	context_window: "上下文窗口（token）",
@@ -52,13 +56,13 @@ const labels = {
 	message_event_retention_days: "消息事件保留（天）",
 	send: "允许发送消息",
 	search: "启用 TinyFish 搜索",
-	semantic: "启用群历史语义搜索（OpenRouter Qwen3 embedding，需要 Code Mode）",
 	codemode: "启用 Pi Code Mode",
 	sandbox: "启用沙箱文件/终端工具",
 	tasks: "启用 Pi 后台任务",
 	sticker_sets: "贴纸集名称（逗号分隔，- 清空）",
 	max_per_turn: "每轮最多描述的媒体数",
 	concurrency: "媒体处理并发数",
+	name: "沙箱容器名称",
 	image: "沙箱镜像",
 	docker_host: "rootless Docker 地址",
 	memory: "沙箱内存（例如 1g）",
@@ -205,6 +209,10 @@ async function main() {
 	const custom = existsSync(modelsPath) ? JSON.parse(readFileSync(modelsPath, "utf8")) : { providers: {} };
 	const configuredProviders = new Set();
 	async function authenticate(id, provider) {
+		if (!provider) {
+			category = "unknown_provider";
+			throw new Error();
+		}
 		if (configuredProviders.has(id)) return;
 		const methods = [];
 		if (provider.auth.apiKey?.login) methods.push("API key");
@@ -368,26 +376,47 @@ async function main() {
 		files.set(absolute(config.persona_path), text);
 	}
 	config.tools ??= {};
+	delete config.tools.semantic;
 	await fields(config.tools, properties.tools.properties, {
 		send: true,
 		search: false,
-		semantic: false,
 		codemode: false,
 		sandbox: false,
 		tasks: false,
 	});
 	if (config.tools.tasks) config.tools.sandbox = true;
-	if (config.tools.semantic) config.tools.codemode = true;
 	await fields(config, properties, { sticker_sets: [] });
 	if (config.tools.search) await secret("tiny_fish_api_key", "TinyFish API key");
-	if (config.tools.semantic) await authenticate("openrouter", runtime.getProvider("openrouter"));
-	print("没被点名的消息：配置接话判断模型时由它决定是否接话，否则每条都接。");
-	if (await yes("使用接话判断模型（Gemini Decisions 或 Pi classifier）？", Boolean(config.decider))) {
-		const decider = config.decider ?? { model: `${GEMINI_DECIDER_PROVIDER}/gemini-decision-1` };
-		decider.model = await ask("判断模型（provider/model）", decider.model, properties.decider.properties.model);
+	if (await yes("启用群历史语义搜索（OpenAI 兼容 /embeddings 模型，需要 Code Mode）？", Boolean(config.semantic))) {
+		config.tools.codemode = true;
+		const semantic = config.semantic ?? {
+			model: "openrouter/qwen/qwen3-embedding-8b",
+			dimensions: DEFAULT_SEMANTIC_DIMENSIONS,
+		};
+		semantic.model = await ask(
+			"Embedding 模型（provider/model）",
+			semantic.model,
+			properties.semantic.properties.model,
+		);
+		const providerId = semantic.model.slice(0, semantic.model.indexOf("/"));
+		await authenticate(providerId, runtime.getProvider(providerId));
+		semantic.dimensions = await ask(
+			"向量维度",
+			semantic.dimensions ?? DEFAULT_SEMANTIC_DIMENSIONS,
+			properties.semantic.properties.dimensions,
+		);
+		config.semantic = semantic;
+	} else delete config.semantic;
+	print("没被点名的消息：配置 Pi classifier 判断模型时由它决定是否接话，否则每条人类消息都接。");
+	if (await yes("使用 Pi classifier 接话判断模型？", Boolean(config.decider))) {
+		const decider = config.decider ?? { model: DEFAULT_DECIDER_MODEL };
+		decider.model = await ask(
+			"判断模型（provider/model）",
+			decider.model,
+			properties.decider.properties.model,
+		);
 		const providerId = decider.model.slice(0, decider.model.indexOf("/"));
-		if (providerId === GEMINI_DECIDER_PROVIDER) await secret("gemini_api_key", "Gemini API key");
-		else await authenticate(providerId, runtime.getProvider(providerId));
+		await authenticate(providerId, runtime.getProvider(providerId));
 		decider.threshold = await ask(
 			"接话阈值（0–1，越高越安静）",
 			decider.threshold ?? DEFAULT_DECIDER_THRESHOLD,
@@ -408,7 +437,8 @@ async function main() {
 	if (config.tools.sandbox) {
 		config.sandbox ??= {};
 		await advanced("沙箱参数", config.sandbox, properties.sandbox.properties, {
-			image: "tg-box:4",
+			name: "tg-box",
+			image: DEFAULT_BOX_IMAGE,
 			docker_host: "unix:///run/tgbox/docker.sock",
 			memory: "1g",
 			cpus: 2,
@@ -484,21 +514,7 @@ async function main() {
 		const path = join(validation, "telegram.config.ts");
 		atomic(path, "export default " + render(candidate) + ";\n");
 		const resolved = loadConfig(directory, { configPath: path });
-		const { bot } = resolved;
-		assertBotModelConfigured({ ...bot, thinkingLevel: bot.reasoningEffort }, runtime);
-		const selected = runtime.getModel(bot.provider, bot.model);
-		if (selected.contextWindow <= MIN_COMPACTION_RESERVE) {
-			category = "context_window_too_small";
-			throw new Error();
-		}
-		if (resolved.media.mode === "hybrid" && !selected.input.includes("image")) {
-			category = "image_input_unsupported";
-			throw new Error();
-		}
-		if (bot.decider) {
-			category = "decider_unavailable";
-			createDecider(runtime, bot.decider, bot.name, resolved.geminiApiKey);
-		}
+		preflightBotModels(resolved, runtime);
 		category = "configuration_write_failed";
 		for (const [target, content] of files) atomic(target, content);
 		atomic(
@@ -518,14 +534,9 @@ try {
 	await main();
 } catch (error) {
 	if (cancelled.signal.aborted) category = "cancelled";
-	else if (
-		["unknown_model", "unauthenticated_provider", "unsupported_reasoning_effort", "image_input_unsupported"].includes(
-			error?.category,
-		)
-	)
-		category = error.category;
+	else if (typeof error?.category === "string") category = error.category;
 	process.stderr.write(
-		"配置失败 [" + category + "]（步骤 " + stage + "/7）。请修正该步骤后重新运行安装命令；凭据内容不会写入诊断。\n",
+		"配置失败 [" + category + "]（步骤 " + stage + "/7）。请修正该步骤后重新运行配置或安装命令；凭据内容不会写入诊断。\n",
 	);
 	process.exitCode = 1;
 } finally {

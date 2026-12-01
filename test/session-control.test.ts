@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { configDirectory, defaultConfigPath, loadConfig, stateDirectory } from "../src/config.ts";
 import { updateBotModelConfig } from "../src/onboarding/config-core.ts";
 import { addCron, describeCrons, parseSchedule, removeCron, tickCrons } from "../src/agent/cron.ts";
+import { truncateWellFormed } from "../src/tools/semantic.ts";
 import { openDb } from "../src/db/db.ts";
 import {
 	consumedControlMessageIds,
@@ -133,9 +134,10 @@ test("mutating control commands require a human admin and never reach the provid
 		assert.deepEqual(cancelled, []);
 		assert.match((await service.handle(command(6, { id: 42 }, "/task cancel t1"))).text!, /已取消 t1/);
 		assert.match((await service.handle(command(8, { id: 42 }, "/task cancel c2"))).text!, /已取消 c2/);
-		assert.deepEqual(cancelled, ["t1", "c2"]);
+		assert.match((await service.handle(command(9, { id: 42 }, "/task cancel j3"))).text!, /已取消 j3/);
+		assert.deepEqual(cancelled, ["t1", "c2", "j3"]);
 		// Every command message is excluded from provider context, whatever its outcome.
-		assert.deepEqual(consumedControlMessageIds(db, CHAT), new Set([1, 2, 3, 4, 5, 6, 8]));
+		assert.deepEqual(consumedControlMessageIds(db, CHAT), new Set([1, 2, 3, 4, 5, 6, 8, 9]));
 		// A command addressed to another bot is not ours to answer.
 		assert.equal(
 			parseTelegramControlCommand(
@@ -178,11 +180,14 @@ test("mutating control commands require a human admin and never reach the provid
 		assert.match(addCron(db, "30m", "check oven"), /^c1 scheduled/);
 		assert.match(describeCrons(db), /^c1 \[once -> /);
 		let fired = 0;
-		tickCrons(db, () => Boolean(++fired), Date.now() + 31 * 60_000);
+		await tickCrons(db, async () => Boolean(++fired), Date.now() + 31 * 60_000);
 		assert.equal(fired, 1);
 		assert.equal(describeCrons(db), "");
 		assert.match(addCron(db, "0 9 * * *", "morning news"), /^c2 scheduled/);
 		assert.equal(removeCron(db, "c2"), true);
+		const cut = truncateWellFormed(`${"a".repeat(499)}🟦`, 500);
+		assert.equal(cut, "a".repeat(499));
+		assert.equal(cut.isWellFormed(), true);
 	} finally {
 		db.close();
 	}

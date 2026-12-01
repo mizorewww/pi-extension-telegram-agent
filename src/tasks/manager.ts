@@ -184,7 +184,7 @@ const Reporter = defineTask<
 				const row = (await tx.doc(Tasks, runtime.conversationId)).items[task.input.id];
 				if (!row || terminal(row.phase) || row.reporter !== task.id) return finished;
 				const result = task.state.checkpoint;
-				await main.submit(tx, reportInput(task.input.id, row, result.status, result.text, `task-result:${task.id}`));
+				await main.admit(tx, reportInput(task.input.id, row, result.status, result.text, `task-result:${task.id}`));
 				row.phase = result.status;
 				return finished;
 			}, context);
@@ -207,7 +207,7 @@ const Deadline = defineTask<{ id: string; at: number }, { phase: "sleep" } | { p
 				await runtime.commit(async (tx) => {
 					const current = (await tx.doc(Tasks, runtime.conversationId)).items[task.input.id];
 					if (current && !terminal(current.phase)) {
-						await main.submit(
+						await main.admit(
 							tx,
 							reportInput(task.input.id, current, "failed", "Task deadline exceeded", `task-deadline:${task.input.id}`),
 						);
@@ -242,7 +242,7 @@ const reportTool = defineTool({
 		await api.commit(async (tx) => {
 			const row = (await tx.doc(Tasks, child.parent!)).items[child.id];
 			if (!row || terminal(row.phase) || (args.kind === "progress" && api.now() - row.lastProgress < 300_000)) return;
-			await parent.submit(tx, reportInput(child.id, row, args.kind, args.text, `task-report:${api.taskId}`));
+			await parent.admit(tx, reportInput(child.id, row, args.kind, args.text, `task-report:${api.taskId}`));
 			row.phase = args.kind === "progress" ? "running" : args.kind;
 			row.lastProgress = api.now();
 			// Pi stops only all-terminate rounds; cap this round when report shares it with another tool.
@@ -385,7 +385,7 @@ export class TaskManager {
 		await this.conversation().commit(async (tx) => {
 			const current = (await tx.doc(Tasks, this.conversation().id)).items[id];
 			if (!current || terminal(current.phase)) return;
-			await this.conversation().submit(
+			await this.conversation().admit(
 				tx,
 				reportInput(id, current, "cancelled", "Cancelled by request", `task-cancel:${id}`),
 			);

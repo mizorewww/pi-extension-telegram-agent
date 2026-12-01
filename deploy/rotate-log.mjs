@@ -1,4 +1,7 @@
 import { closeSync, openSync } from "node:fs";
+import { join } from "node:path";
 import { rotateLogFile } from "../dist/src/observability/log.js";
-rotateLogFile("/var/lib/pi-telegram-agent/daemon.log");
-closeSync(openSync("/var/lib/pi-telegram-agent/daemon.log", "a", 0o600));
+
+const logPath = join(process.env.TG_STATE_DIR || "/var/lib/pi-telegram-agent", "daemon.log");
+rotateLogFile(logPath);
+closeSync(openSync(logPath, "a", 0o600));

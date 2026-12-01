@@ -17,33 +17,34 @@ curl -fsSL https://github.com/mizorewww/pi-extension-telegram-agent/releases/lat
 
 ## 准备好这些信息
 
-服务器环境为 **Linux x86_64、systemd 和 sudo 权限**。安装器使用 `curl`、`tar` 和 `xz`；工作区启用时，主机会使用 Docker CLI、 `dockerd-rootless.sh`、`rootlesskit`、`slirp4netns`、`newuidmap` 与 `newgidmap`。视频识别使用主机上的 FFmpeg。
+服务器环境为 **Linux x86_64、systemd 和 sudo 权限**。安装器使用 `curl`、`tar` 和 `xz`；工作区启用时，主机会使用 Docker CLI、`dockerd-rootless.sh`、`rootlesskit`、`slirp4netns`、`newuidmap` 与 `newgidmap`。视频识别使用主机上的 FFmpeg。
 
 配置向导会依次收集：
 
 - **Telegram**：supergroup ID、管理员的数字 user ID、BotFather 创建的 bot token。把 bot 加入群组，为它开启群消息读取与发言权限。
 - **模型**：Pi provider、模型、reasoning 档位，以及对应的 API key 或 OAuth 登录。已有 Pi 认证可直接用于配置。
-- **Bot**：名称、人设、接话判断模型（可选，默认 Gemini Decisions，也可用 Pi classifier）、冷却时间，以及发送、搜索、脚本和工作区工具。
-- **媒体与任务**：hybrid 媒体描述、TinyFish key、Gemini key（语义搜索）、研究工作流和任务并发。
-- **运行参数**：上下文预算、请求超时、重试、保留期，以及容器资源配额。
+- **Bot**：名称、人设、Pi classifier 接话判断模型（可选，如 `openrouter/google/gemini-decision-1` 或 `openrouter/~perplexity/pplx-decider-latest`）、冷却时间，以及发送、搜索、脚本和工作区工具。
+- **媒体、语义检索与任务**：hybrid 媒体描述、TinyFish key、OpenAI 兼容 `/embeddings` 模型（复用 Pi provider 认证）、研究工作流和任务并发。
+- **运行参数**：时区、上下文预算、可选独立压缩模型（`compaction_model`）、请求超时、重试、保留期，以及容器名称与资源配额。
 
 每个配置步骤提供当前值与默认值。最终审阅会展示将要保存的设置，凭据采用隐藏输入与脱敏显示。
 
 ## 它在群里做什么
 
-Pi Telegram Agent 把一个带有人设的 AI 成员放进 Telegram 群，一次部署对应一个 bot。群友通过 @、回复或名称邀请 bot 回应；其余消息（包括其他 bot 的发言）交给一个小型判断模型决定要不要接话，它只读最近几行消息，不进入 bot 的上下文；没有配置判断模型时每条都接。
+Pi Telegram Agent 把一个带有人设的 AI 成员放进 Telegram 群，一次部署对应一个 bot。群友通过 @、回复或名称邀请 bot 回应；其余消息交给一个小型 Pi classifier 判断模型决定要不要接话，它只读最近几行消息（支持图片输入的分类器还会看最近的媒体），不进入 bot 的上下文；没有配置判断模型时人类消息每条都接，其他 bot 消息默认不接以避免互聊循环。
 
-判断模型默认用 `google/gemini-decision-1`（Gemini Decisions API，用 `.env` 的 `gemini_api_key`），它还会看最近几条消息里的图片、sticker 和视频截帧；也可以换成任一 Pi classifier，例如 `openrouter/~perplexity/pplx-decider-latest`（OpenRouter 别名，始终指向最新的 Decider；Pi 1.5.2 的 `models.json` 不能新增 classifier，只能用 Pi 目录里已有的 id）。标注好的判断示例属于部署数据，不进代码库：把 markdown 文件放进配置目录，用 `decider.examples_path` 指向它，仓库已在 `.gitignore` 忽略 `decider-examples*.md`。[示例 gist](https://gist.github.com/mizorewww/1dc8c6d7f2e5e563e79ed910c009bae9) 里有一套为 pplx-decider 调过的示例；在真实群聊上实测，Gemini 不带示例效果最好。
+判断模型可配置任意已认证的 Pi classifier，例如 `openrouter/google/gemini-decision-1` 或 `openrouter/~perplexity/pplx-decider-latest`（Pi 1.7.0 的 `models.json` 不能新增 classifier，只能用 Pi 目录里已有的 id）。标注好的判断示例属于部署数据，不进代码库：把 markdown 文件放进配置目录，用 `decider.examples_path` 指向它，仓库已在 `.gitignore` 忽略 `decider-examples*.md`。[示例 gist](https://gist.github.com/mizorewww/1dc8c6d7f2e5e563e79ed910c009bae9) 里有一套为 pplx-decider 调过的示例；在真实群聊上实测，Gemini 不带示例效果最好。
 
 | 能力 | 使用方式 |
 |---|---|
-| 群聊表达 | 文字、贴纸、reaction，以及生成的图片和文件 |
+| 群聊表达 | 文字、富文本长文（`send.rich`）、贴纸、reaction，以及生成的图片和文件 |
 | 看图与视频 | hybrid 由聊天模型为每个媒体缓存一次描述；需要细节时 bot 用 `tg_download` 取到工作区，再用 Pi 原生 `read` 看图 |
-| 搜索与历史 | TinyFish 检索公开资料，`tg_messages` 查询群内归档；开启 `semantic` 后可按意思找回历史对话（用 Pi 里的 OpenRouter 凭证调用 `qwen/qwen3-embedding-8b`） |
+| 搜索与历史 | TinyFish 检索公开资料，`tg_messages` 查询群内归档；配置 `semantic` 后可复用任意兼容 Pi provider 的 `/embeddings` 接口按意思找回历史对话 |
+| 定时提醒 | `cron` 管理单次或 5 段 cron 周期提醒，跨重启与 `/new` 保留 |
 | 编程工作区 | Pi 原生 `read`、`write`、`edit`、`bash` 在隔离容器中处理文件与数据 |
 | 后台研究 | `task` 运行工作流，`job` 执行脚本，结果回到发起对话 |
 
-Pi 1.5.2 负责会话、持久化、队列、压缩、工具执行和任务恢复。Telegram 适配层负责群聊路由、媒体、公开发送与管理员操作。压缩和 hybrid 媒体描述都使用当前聊天模型。
+Pi 1.7.0 负责会话、持久化、队列、压缩、工具执行和任务恢复。Telegram 适配层负责群聊路由、媒体、公开发送与管理员操作。上下文压缩默认使用聊天模型（可通过 `compaction_model` 指定其他已认证模型），hybrid 媒体描述使用当前聊天模型。
 
 ## 使用与维护
 
@@ -54,7 +55,7 @@ Pi 1.5.2 负责会话、持久化、队列、压缩、工具执行和任务恢�
 | `/help`、`/status` | 查看用法、当前状态与 Pi 累计用量 |
 | `/model` | 选择已认证的模型并立即切换 |
 | `/new`、`/compact` | 开启新会话、压缩当前上下文 |
-| `/task` | 查看和管理后台任务 |
+| `/task` | 查看和取消后台任务、脚本与定时任务（`/task cancel tN\|jN\|cN`） |
 | `/box reset` | 清空工作区 |
 
 服务器上的操作入口：
@@ -72,10 +73,10 @@ sudo telegram-agent debug --since 30m
 | 内容 | 位置与所有者 |
 |---|---|
 | 发布程序与独立 Node | `/opt/pi-telegram-agent`，由 root 管理 |
-| 配置、人设、工作流与 `.env` | `/etc/pi-telegram-agent`，由服务用户管理 |
-| 数据库、媒体、日志与 Pi 认证 | `/var/lib/pi-telegram-agent`，由服务用户管理 |
+| 配置、人设、工作流与 `.env` | `/etc/pi-telegram-agent`（或 `TG_CONFIG_DIR`），由服务用户管理 |
+| 数据库、媒体、日志与 Pi 认证 | `/var/lib/pi-telegram-agent`（或 `TG_STATE_DIR`），由服务用户管理 |
 | daemon | `pi-telegram-agent` 用户、系统级 `telegram-agent.service` |
-| 工作区容器 | 独立 `tgbox` 用户的 rootless Docker |
+| 工作区容器 | 独立 `tgbox` 用户的 rootless Docker（默认禁用宿主机回环映射） |
 
 备份时先运行 `sudo telegram-agent stop`，保存 `/etc/pi-telegram-agent` 与 `/var/lib/pi-telegram-agent`，再运行 `sudo telegram-agent start`。完整发布记录见 [CHANGELOG](CHANGELOG.md)。
 

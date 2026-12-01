@@ -153,6 +153,7 @@ if ! runuser -u tgbox -- docker --host "$socket" info --format '{{json .Security
 Description=Telegram sandbox rootless Docker
 [Service]
 Type=simple
+Environment=DOCKERD_ROOTLESS_ROOTLESSKIT_DISABLE_HOST_LOOPBACK=true
 ExecStart=$(command -v dockerd-rootless.sh) --host $socket --group 0
 Restart=always
 RestartSec=3
@@ -174,7 +175,7 @@ UNIT
 fi
 runuser -u tgbox -- docker --host "$socket" info --format '{{json .SecurityOptions}}' | grep -q 'name=rootless'
 # Build the release image; custom images are supplied by the operator.
-if [[ $workspace_image == tg-box:4 ]]; then
+if [[ $workspace_image == tg-box:5 ]]; then
   runuser -u tgbox -- docker --host "$socket" build -t "$workspace_image" "$release/deploy/box"
 fi
 as_service docker --host "$socket" info --format '{{json .SecurityOptions}}' | grep -q 'name=rootless'

@@ -7,6 +7,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createRegistry, defineExtension, defineTool, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
 import { telegramCodemode } from "../src/agent/extensions/codemode.ts";
+import { messagesToolWithSemantic } from "../src/agent/tools.ts";
 
 async function runScript(code: string) {
 	const models = createModels();
@@ -47,6 +48,19 @@ async function runScript(code: string) {
 						throw new Error("must not run");
 					},
 				}),
+				defineTool({
+					...messagesToolWithSemantic(),
+					callers: ["model", "tools"],
+					execute: async () => {
+						const payload = {
+							rows: [],
+							next_before_id: null,
+							next_after_id: null,
+							matches: [{ first_id: 10, last_id: 20, score: 0.875, in_rows: false }],
+						};
+						return { output: [{ type: "text", text: JSON.stringify(payload) }], structuredOutput: payload };
+					},
+				}),
 			],
 		}),
 	);
@@ -75,9 +89,9 @@ async function runScript(code: string) {
 
 test("code mode has no host or model APIs and cannot call model-only tools", { timeout: 30_000 }, async () => {
 	const result = await runScript(
-		"return [typeof fetch, typeof process, typeof require, typeof Bun, typeof models, 'private' in tools, await tools.probe({})].join(',')",
+		"const sem = await tools.tg_messages({ semantic: 'topic' }); return [typeof fetch, typeof process, typeof require, typeof Bun, typeof models, 'private' in tools, await tools.probe({}), sem.matches[0].in_rows].join(',')",
 	);
-	assert.match(result.text, /undefined,undefined,undefined,undefined,undefined,false,pong/);
+	assert.match(result.text, /undefined,undefined,undefined,undefined,undefined,false,pong,false/);
 });
 
 test("nested send does not prematurely terminate its code mode script", { timeout: 30_000 }, async () => {

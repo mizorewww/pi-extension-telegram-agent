@@ -1,5 +1,5 @@
 // The only configuration source: trusted `telegram.config.ts` in TG_CONFIG_DIR plus `.env`
-// (`key: value`) for Telegram/TinyFish/Gemini secrets. LLM credentials stay in Pi's auth store.
+// (`key: value`) for Telegram and TinyFish secrets. All model/classifier/embedding credentials stay in Pi's auth store.
 // Validation collects every error and throws one ConfigError listing them all.
 
 import { readFileSync, existsSync, statSync } from "node:fs";
@@ -24,10 +24,12 @@ import type { ModelThinkingLevel as ThinkingLevel } from "@earendil-works/pi-ai"
 import type { BoxConfig } from "./sandbox/box.ts";
 import type { TasksConfig } from "./tasks/manager.ts";
 import { loadPiModelDefaults, type PiModelDefaults } from "./agent/model-runtime.ts";
-import { DEFAULT_DECIDER_THRESHOLD, GEMINI_DECIDER_PROVIDER } from "./agent/decider.ts";
+import { DEFAULT_DECIDER_THRESHOLD } from "./agent/decider.ts";
 
 /** Pi keeps this much room for the next response; compaction_threshold must leave it free. */
 export const MIN_COMPACTION_RESERVE = 16_384;
+export const DEFAULT_BOX_IMAGE = "tg-box:5";
+export const DEFAULT_SEMANTIC_DIMENSIONS = 768;
 
 type CacheRetention = "none" | "short" | "long";
 /** "off": placeholders only; "hybrid": the chat model describes each new medium once as text. */
@@ -36,6 +38,7 @@ export type MediaMode = "off" | "hybrid";
 const text = str({ pattern: "\\S" });
 const positive = num({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
 const reasoning = oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+const modelRef = str({ pattern: "^[^/\\s]+/\\S+$" });
 const workflowsSchema = unsafe<Record<string, string>>({
 	type: "object",
 	propertyNames: str({ pattern: "^[a-z][a-z0-9_-]{0,31}$" }),
@@ -47,28 +50,35 @@ export const configSchema = obj({
 	name: opt(str()),
 	token_env: text,
 	persona_path: text,
+	timezone: opt(text),
 	provider: opt(text),
 	model: opt(text),
 	reasoning_effort: opt(reasoning),
 	cache_retention: opt(oneOf(["none", "short", "long"])),
 	compaction_threshold: opt(positive),
 	compaction_keep_recent: opt(positive),
-	compaction_model: opt(str({ pattern: "^[^/\\s]+/\\S+$" })),
+	compaction_model: opt(modelRef),
 	cooldown_ms: opt(num({ minimum: 0 })),
 	provider_timeout_ms: opt(num({ minimum: 1000, maximum: 3_600_000 })),
 	provider_retries: opt(int({ minimum: 0, maximum: 5 })),
 	decider: opt(
 		obj({
-			model: str({ pattern: "^[^/\\s]+/\\S+$" }),
+			model: modelRef,
 			threshold: opt(num({ minimum: 0, maximum: 1 })),
 			examples_path: opt(text),
+		}),
+	),
+	semantic: opt(
+		obj({
+			model: modelRef,
+			dimensions: opt(int({ minimum: 64, maximum: 4096 })),
+			query_prefix: opt(str()),
 		}),
 	),
 	tools: opt(
 		obj({
 			send: opt(bool()),
 			search: opt(bool()),
-			semantic: opt(bool()),
 			codemode: opt(bool()),
 			sandbox: opt(bool()),
 			tasks: opt(bool()),
@@ -85,6 +95,7 @@ export const configSchema = obj({
 	),
 	sandbox: opt(
 		obj({
+			name: opt(str({ pattern: "^[a-z0-9][a-z0-9_-]{0,47}$" })),
 			image: opt(text),
 			docker_host: opt(text),
 			memory: opt(text),
@@ -108,7 +119,7 @@ const configValidator = compile(configSchema);
 export type TelegramConfigInput = Static<typeof configSchema>;
 export type TelegramAdmin = number;
 
-/** A classifier model that decides whether an unaddressed message deserves a reply. */
+/** A Pi classifier model that decides whether an unaddressed message deserves a reply. */
 export interface DeciderConfig {
 	provider: string;
 	model: string;
@@ -117,13 +128,21 @@ export interface DeciderConfig {
 	examplesPath: string | null;
 }
 
+/** OpenAI-compatible `/embeddings` model served through a configured Pi provider. */
+export interface SemanticConfig {
+	provider: string;
+	model: string;
+	dimensions: number;
+	queryPrefix: string;
+}
+
 export interface BotConfig {
 	name: string;
 	token: string;
 	personaPath: string;
 	/** Quiet time after a turn before unaddressed messages are judged again. */
 	cooldownMs: number;
-	/** Null: every unaddressed message gets a turn. */
+	/** Null: every unaddressed human message gets a turn. */
 	decider: DeciderConfig | null;
 	provider: string;
 	model: string;
@@ -135,7 +154,7 @@ export interface BotConfig {
 	cacheRetention: CacheRetention;
 	providerTimeoutMs: number;
 	providerRetries: number;
-	tools: { send: boolean; search: boolean; semantic: boolean; codemode: boolean; sandbox: boolean; tasks: boolean };
+	tools: { send: boolean; search: boolean; codemode: boolean; sandbox: boolean; tasks: boolean };
 	stickerSets: string[];
 }
 
@@ -148,12 +167,13 @@ export interface AppConfig {
 	configDir: string;
 	dataDir: string;
 	dbPath: string;
+	timezone: string;
 	groupPeerId: number;
 	/** `-100<groupPeerId>`: the one chat id ingestion accepts and every send targets. */
 	groupChatId: number;
 	bot: BotConfig;
+	semantic: SemanticConfig | null;
 	tinyfishApiKey: string;
-	geminiApiKey: string;
 	contextWindow: number;
 	media: { mode: MediaMode; maxPerTurn: number; concurrency: number };
 	/** Work box settings; null when the deployment has no sandbox section. */
@@ -197,6 +217,20 @@ function resolvePath(rootDir: string, p: string): string {
 	if (isAbsolute(p)) return resolve(p);
 	if (p.startsWith("~/")) return join(homedir(), p.slice(2));
 	return resolve(rootDir, p);
+}
+
+function validTimeZone(zone: string): boolean {
+	try {
+		new Intl.DateTimeFormat(undefined, { timeZone: zone });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+function splitModelRef(ref: string): { provider: string; model: string } {
+	const slash = ref.indexOf("/");
+	return { provider: ref.slice(0, slash), model: ref.slice(slash + 1) };
 }
 
 const configJiti = createJiti(import.meta.url, { interopDefault: false, moduleCache: false });
@@ -243,6 +277,8 @@ function validate(
 ): string[] {
 	const errors: string[] = [];
 	if (!identityOnly && !env[raw.token_env]) errors.push(`[config] token_env: missing env key ${raw.token_env}`);
+	if (raw.timezone !== undefined && !validTimeZone(raw.timezone.trim()))
+		errors.push("[config] timezone: must be a valid IANA time zone (e.g. Asia/Singapore or UTC)");
 	const persona = resolvePath(rootDir, raw.persona_path);
 	if (!existsSync(persona) || !statSync(persona).isFile())
 		errors.push("[config] persona_path: persona must be a readable file");
@@ -251,6 +287,7 @@ function validate(
 		if (!existsSync(examples) || !statSync(examples).isFile())
 			errors.push("[config] decider.examples_path: must be a readable file");
 	}
+	if (raw.semantic && !raw.tools?.codemode) errors.push("[config] semantic: needs tools.codemode (tg_messages)");
 	if (raw.tools?.sandbox && !raw.sandbox) errors.push("[config] tools.sandbox: needs sandbox configuration");
 	if (raw.tools?.tasks && (!raw.tools.sandbox || !raw.tasks))
 		errors.push("[config] tools.tasks: needs sandbox and tasks configuration");
@@ -285,14 +322,20 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 	const errors = validate(rootDir, raw, env, identityOnly);
 	if (errors.length > 0) throw new ConfigError(errors);
 
-	const str = (value?: string) => value?.trim();
-	const needsPiDefaults = !identityOnly && (str(raw.provider) == null || str(raw.model) == null);
+	const trim = (value?: string) => value?.trim();
+	const defaultTz = process.env.TZ?.trim();
+	const timezone =
+		trim(raw.timezone) ||
+		(defaultTz && validTimeZone(defaultTz) ? defaultTz : null) ||
+		Intl.DateTimeFormat().resolvedOptions().timeZone ||
+		"UTC";
+	const needsPiDefaults = !identityOnly && (trim(raw.provider) == null || trim(raw.model) == null);
 	const pi =
 		options.piModelDefaults ??
 		(needsPiDefaults ? loadPiModelDefaults(rootDir) : { provider: undefined, model: undefined });
-	const provider = str(raw.provider) ?? pi.provider ?? "";
+	const provider = trim(raw.provider) ?? pi.provider ?? "";
 	// A provider switch without a model must not inherit Pi's model for another provider.
-	const model = str(raw.model) ?? (str(raw.provider) && str(raw.provider) !== pi.provider ? "" : (pi.model ?? ""));
+	const model = trim(raw.model) ?? (trim(raw.provider) && trim(raw.provider) !== pi.provider ? "" : (pi.model ?? ""));
 	if (!identityOnly && !provider) errors.push("[config] provider: select one in config or Pi /model");
 	if (!identityOnly && !model)
 		errors.push(`[config] provider "${provider}" has no model; select both in config or Pi /model`);
@@ -309,17 +352,14 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 			`[config] compaction_threshold ${compactionThreshold}: effective trigger is capped at ${maxThreshold} (context_window ${contextWindow} minus ${MIN_COMPACTION_RESERVE} reserve); use a value <= ${maxThreshold}`,
 		);
 	const tools = raw.tools ?? {};
-	const deciderSlash = raw.decider?.model.indexOf("/") ?? -1;
-	const compactionSlash = raw.compaction_model?.indexOf("/") ?? -1;
 	const bot: BotConfig = {
-		name: str(raw.name) || "bot",
+		name: trim(raw.name) || "bot",
 		token: identityOnly ? "" : (env[raw.token_env] ?? ""),
 		personaPath: resolvePath(rootDir, raw.persona_path),
 		cooldownMs: raw.cooldown_ms ?? 2000,
 		decider: raw.decider
 			? {
-					provider: raw.decider.model.slice(0, deciderSlash),
-					model: raw.decider.model.slice(deciderSlash + 1),
+					...splitModelRef(raw.decider.model),
 					threshold: raw.decider.threshold ?? DEFAULT_DECIDER_THRESHOLD,
 					examplesPath: raw.decider.examples_path ? resolvePath(rootDir, raw.decider.examples_path) : null,
 				}
@@ -329,33 +369,29 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		reasoningEffort: raw.reasoning_effort ?? "off",
 		compactionThreshold,
 		compactionKeepRecent: raw.compaction_keep_recent ?? 20_000,
-		compactionModel: raw.compaction_model
-			? {
-					provider: raw.compaction_model.slice(0, compactionSlash),
-					model: raw.compaction_model.slice(compactionSlash + 1),
-				}
-			: null,
+		compactionModel: raw.compaction_model ? splitModelRef(raw.compaction_model) : null,
 		cacheRetention: raw.cache_retention ?? "short",
 		providerTimeoutMs: raw.provider_timeout_ms ?? 300_000,
 		providerRetries: raw.provider_retries ?? 2,
 		tools: {
 			send: tools.send !== false,
 			search: tools.search === true,
-			semantic: tools.semantic === true,
 			codemode: tools.codemode === true,
 			sandbox: tools.sandbox === true,
 			tasks: tools.tasks === true,
 		},
 		stickerSets: [...(raw.sticker_sets ?? [])],
 	};
+	const semantic: SemanticConfig | null = raw.semantic
+		? {
+				...splitModelRef(raw.semantic.model),
+				dimensions: raw.semantic.dimensions ?? DEFAULT_SEMANTIC_DIMENSIONS,
+				queryPrefix: raw.semantic.query_prefix ?? "",
+			}
+		: null;
 	const tinyfishApiKey = env.tiny_fish_api_key ?? "";
 	if (!identityOnly && !tinyfishApiKey && bot.tools.search)
 		errors.push('[config] tools.search: needs "tiny_fish_api_key" in .env');
-	const geminiApiKey = env.gemini_api_key ?? "";
-	if (!identityOnly && !geminiApiKey && bot.decider?.provider === GEMINI_DECIDER_PROVIDER)
-		errors.push('[config] decider: google models need "gemini_api_key" in .env');
-	if (bot.tools.semantic && !bot.tools.codemode)
-		errors.push("[config] tools.semantic: needs tools.codemode (tg_messages)");
 	if (errors.length > 0) throw new ConfigError(errors);
 
 	const dataDir = resolve(options.stateDir ?? stateDirectory());
@@ -363,18 +399,19 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		configDir: rootDir,
 		dataDir,
 		dbPath: join(dataDir, "agent.db"),
+		timezone,
 		groupPeerId,
 		groupChatId: Number(`-100${groupPeerId}`),
 		bot,
+		semantic,
 		tinyfishApiKey,
-		geminiApiKey,
 		contextWindow,
 		media: {
 			mode: mediaMode,
 			maxPerTurn: media.max_per_turn ?? 2,
 			concurrency: media.concurrency ?? 2,
 		},
-		sandbox: raw.sandbox === undefined ? null : sandboxConfig(raw.sandbox),
+		sandbox: raw.sandbox === undefined ? null : sandboxConfig(raw.sandbox, timezone),
 		tasks: raw.tasks === undefined ? null : tasksConfig(rootDir, raw.tasks),
 		retention: {
 			rawUpdateDays: raw.raw_update_retention_days ?? 30,
@@ -384,14 +421,16 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 	};
 }
 
-function sandboxConfig(raw: NonNullable<TelegramConfigInput["sandbox"]>): BoxConfig {
+function sandboxConfig(raw: NonNullable<TelegramConfigInput["sandbox"]>, timezone: string): BoxConfig {
 	return {
-		image: raw.image ?? "tg-box:4",
+		name: raw.name ?? "tg-box",
+		image: raw.image ?? DEFAULT_BOX_IMAGE,
 		dockerHost: raw.docker_host ?? "unix:///run/tgbox/docker.sock",
 		memory: raw.memory ?? "1g",
 		cpus: raw.cpus ?? 2,
 		pids: raw.pids ?? 256,
 		network: raw.network ?? true,
+		timezone,
 	};
 }
 
