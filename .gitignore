@@ -159,6 +159,7 @@ personas/*.md
 !personas/template.en.md
 .DS_Store
 
-# pi-subagents run artifacts
+# Local Pi runtime/extensions
+.pi/providers/
 .pi/subagents/
 __pycache__/
