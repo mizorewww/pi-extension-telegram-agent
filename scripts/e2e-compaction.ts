@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { loadConfig } from "../src/config.ts";
 import { openDb } from "../src/db/db.ts";
 import { BotApi } from "../src/telegram/api.ts";
+import { createTelegramTransport } from "../src/telegram/transport.ts";
 import { inspectVideoTranscoder } from "../src/media/video-frames.ts";
 import { BotRuntime } from "../src/agent/runtime.ts";
 import { createInstalledPiModelRuntime, createSharedModelRuntime } from "../src/agent/model-runtime.ts";
@@ -23,7 +24,7 @@ try {
 		config,
 		await createSharedModelRuntime([bot], () => createInstalledPiModelRuntime({ cwd: config.configDir })),
 		{
-			api,
+			transport: createTelegramTransport(api, { chatId: config.groupChatId }),
 			decider: null,
 			videoTranscoder: inspectVideoTranscoder(),
 		},

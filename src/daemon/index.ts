@@ -32,6 +32,7 @@ import {
 } from "../telegram/control-command.ts";
 import type { IngestResult } from "../telegram/ingest.ts";
 import { Poller } from "../telegram/poller.ts";
+import { createTelegramTransport } from "../telegram/transport.ts";
 
 // systemd is the only supervisor and keeps a single copy of this process.
 const config = loadConfig();
@@ -105,8 +106,9 @@ const semantic = config.semantic
 			resolveEmbeddingEndpoint(sharedModelRuntime, config.semantic!.provider),
 		)
 	: null;
+const transport = createTelegramTransport(api, { chatId: config.groupChatId });
 const runtime = new BotRuntime(db, bot, config, sharedModelRuntime, {
-	api,
+	transport,
 	decider,
 	...(sharedVisionExecutor ? { visionExecutor: sharedVisionExecutor } : {}),
 	...(visionScheduler ? { visionScheduler } : {}),

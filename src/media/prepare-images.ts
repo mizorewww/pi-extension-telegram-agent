@@ -1,13 +1,13 @@
 // Telegram downloads and video sampling are local policy; Pi prepares native image blocks.
 import type { Database } from "../db/db.ts";
 import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import type { MediaSource } from "../transport/types.ts";
 import {
 	dedupeInFlight,
 	ensureLocalMedia,
 	isVideoMedia,
 	isVisionMedia,
 	type LocalMediaFailure,
-	type MediaDownloadApi,
 } from "./local-cache.ts";
 import { extractVideoFrames, type VideoFrameOutcome } from "./video-frames.ts";
 
@@ -32,7 +32,7 @@ const inFlight = new Map<string, Promise<PrepareMediaImagesResult>>();
 
 export function prepareMediaImages(
 	db: Database,
-	api: MediaDownloadApi,
+	mediaSource: MediaSource,
 	fileUniqueId: string,
 	options: PrepareMediaImagesOptions,
 ): Promise<PrepareMediaImagesResult> {
@@ -43,7 +43,7 @@ export function prepareMediaImages(
 		if (!media || !isVisionMedia(media.kind, media.mime)) return { ok: false, outcome: "media_unavailable" };
 		const video = isVideoMedia(media.kind, media.mime);
 		if (video && !options.videoTranscoder) return { ok: false, outcome: "video_transcoder_unavailable" };
-		const local = await ensureLocalMedia(db, api, fileUniqueId, options);
+		const local = await ensureLocalMedia(db, mediaSource, fileUniqueId, options);
 		if (!local.ok) return local;
 		let sources: PreparedImage[] = [local];
 		if (video) {

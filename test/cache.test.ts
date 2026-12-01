@@ -13,6 +13,7 @@ import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/provid
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { telegramCodemode } from "../src/agent/extensions/codemode.ts";
 import { buildBotRuntimeTools, type BotRuntimeToolHost } from "../src/agent/runtime-tools.ts";
+import { createTelegramTransport } from "../src/telegram/transport.ts";
 import { serializeMessageEvents, type MessageRow } from "../src/agent/serialize.ts";
 import { buildSystemPrompt, sha256Short, CACHE_SCHEMA_VERSION, REPLY_RECOVERY_PROMPT } from "../src/agent/prompt.ts";
 import {
@@ -59,6 +60,7 @@ test("prompt and native tool protocol hashes are stable", async () => {
 	const full = createRegistry();
 	const { extensions } = await buildBotRuntimeTools({
 		bot: { id: "fixture", tools: { ...allTools, sandbox: true, tasks: true } },
+		transport: createTelegramTransport({} as never, { chatId: CHAT_ID }),
 		box: {},
 		config: { tasks: { workflows: { search: "/fixture" } } },
 	} as unknown as BotRuntimeToolHost);

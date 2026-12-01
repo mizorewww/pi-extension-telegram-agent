@@ -2,6 +2,7 @@ import type { Database } from "../db/db.ts";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
+import type { MediaSource } from "../transport/types.ts";
 
 export const MEDIA_DOWNLOAD_MAX_BYTES = 20 * 1024 * 1024;
 const MIMES = {
@@ -17,11 +18,19 @@ const MIMES = {
 	mkv: "video/x-matroska",
 	avi: "video/x-msvideo",
 } as const;
+const MIME_TO_EXTENSION: Record<string, keyof typeof MIMES> = {
+	"image/jpeg": "jpg",
+	"image/png": "png",
+	"image/webp": "webp",
+	"image/gif": "gif",
+	"video/mp4": "mp4",
+	"video/webm": "webm",
+	"video/quicktime": "mov",
+	"video/x-m4v": "m4v",
+	"video/x-matroska": "mkv",
+	"video/x-msvideo": "avi",
+};
 export type SourceMediaMime = (typeof MIMES)[keyof typeof MIMES];
-export interface MediaDownloadApi {
-	getFile(fileId: string, signal?: AbortSignal): Promise<{ file_path?: string }>;
-	downloadFile(filePath: string, signal?: AbortSignal): Promise<Uint8Array>;
-}
 export type LocalMediaFailure =
 	| "aborted"
 	| "media_unavailable"
@@ -100,9 +109,44 @@ export function dedupeInFlight<T>(inFlight: Map<string, Promise<T>>, key: string
 }
 const inFlight = new Map<string, Promise<LocalMediaResult>>();
 
+function sniffMediaFormat(
+	bytes: Uint8Array,
+	extension?: string,
+	mime?: string,
+): { mimeType: SourceMediaMime; sourceExtension: string } | null {
+	if (extension) {
+		const normalized = extension.replace(/^\./, "").toLowerCase();
+		const fromExt = MIMES[normalized as keyof typeof MIMES];
+		if (fromExt) return { mimeType: fromExt, sourceExtension: normalized };
+	}
+	if (mime) {
+		const fromMime = MIME_TO_EXTENSION[mime.toLowerCase()];
+		if (fromMime) return { mimeType: MIMES[fromMime], sourceExtension: fromMime };
+	}
+	if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47)
+		return { mimeType: "image/png", sourceExtension: "png" };
+	if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff)
+		return { mimeType: "image/jpeg", sourceExtension: "jpg" };
+	if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38)
+		return { mimeType: "image/gif", sourceExtension: "gif" };
+	if (
+		bytes.length >= 12 &&
+		bytes[0] === 0x52 &&
+		bytes[1] === 0x49 &&
+		bytes[2] === 0x46 &&
+		bytes[3] === 0x46 &&
+		bytes[8] === 0x57 &&
+		bytes[9] === 0x45 &&
+		bytes[10] === 0x42 &&
+		bytes[11] === 0x50
+	)
+		return { mimeType: "image/webp", sourceExtension: "webp" };
+	return null;
+}
+
 export function ensureLocalMedia(
 	db: Database,
-	api: MediaDownloadApi,
+	mediaSource: MediaSource,
 	fileUniqueId: string,
 	options: EnsureLocalMediaOptions,
 ): Promise<LocalMediaResult> {
@@ -131,25 +175,27 @@ export function ensureLocalMedia(
 		}
 		const fileId = fileIdFor(db, fileUniqueId);
 		if (!fileId) return { ok: false, outcome: "file_id_unavailable" };
-		let remotePath: string | undefined;
+		let downloaded: { bytes: Uint8Array; mime?: string; extension?: string };
 		try {
-			remotePath = (await api.getFile(fileId, signal)).file_path;
-		} catch {
-			return { ok: false, outcome: signal?.aborted ? "aborted" : "telegram_file_unavailable" };
-		}
-		if (!remotePath) return { ok: false, outcome: "telegram_file_unavailable" };
-		const mimeType = sourceMediaMimeForPath(remotePath);
-		if (!mimeType) return { ok: false, outcome: "unsupported_format" };
-		let bytes: Uint8Array;
-		try {
-			bytes = await api.downloadFile(remotePath, signal);
-		} catch {
-			return { ok: false, outcome: signal?.aborted ? "aborted" : "telegram_download_failed" };
+			downloaded = await mediaSource.download({ fileId, fileUniqueId, maxBytes: MEDIA_DOWNLOAD_MAX_BYTES }, signal);
+		} catch (error) {
+			if (signal?.aborted) return { ok: false, outcome: "aborted" };
+			const outcome = (error as { outcome?: LocalMediaFailure } | null)?.outcome;
+			return {
+				ok: false,
+				outcome:
+					outcome === "telegram_file_unavailable" || outcome === "unsupported_format" || outcome === "download_oversize"
+						? outcome
+						: "telegram_download_failed",
+			};
 		}
 		if (signal?.aborted) return { ok: false, outcome: "aborted" };
+		const { bytes } = downloaded;
 		if (!bytes.length) return { ok: false, outcome: "empty_file" };
 		if (bytes.length > MEDIA_DOWNLOAD_MAX_BYTES) return { ok: false, outcome: "download_oversize" };
-		const sourceExtension = extname(remotePath).slice(1).toLowerCase();
+		const format = sniffMediaFormat(bytes, downloaded.extension, downloaded.mime ?? media.mime ?? undefined);
+		if (!format) return { ok: false, outcome: "unsupported_format" };
+		const { mimeType, sourceExtension } = format;
 		let sourcePath: string | null = null;
 		try {
 			sourcePath = installMediaCacheFile(cacheDir, fileUniqueId, sourceExtension, bytes);

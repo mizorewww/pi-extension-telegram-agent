@@ -65,8 +65,15 @@ export const SHARED_PROTOCOL = `# 群聊协议
 - 群里可能还有其他 bot 或成员；不要替他们说话。系统决定哪些消息触发你，不要主动制造 bot 之间的循环对话
 `;
 
-export function buildSystemPrompt(personaText: string, tools: EnabledTools, stickerCatalog = ""): string {
-	const base = `${SHARED_PROTOCOL}\n${toolCapabilityDeclaration(tools)}\n\n---\n\n# 人格与回应策略\n\n${personaText.trim()}`;
+export function buildSystemPrompt(
+	personaText: string,
+	tools: EnabledTools,
+	stickerCatalog = "",
+	protocolAddendum = "",
+): string {
+	const addendum = protocolAddendum.trim();
+	const protocol = addendum ? `${SHARED_PROTOCOL}\n${addendum}\n` : SHARED_PROTOCOL;
+	const base = `${protocol}\n${toolCapabilityDeclaration(tools)}\n\n---\n\n# 人格与回应策略\n\n${personaText.trim()}`;
 	const catalog = stickerCatalog.trim();
 	return catalog ? `${base}\n\n---\n\n${catalog}` : base;
 }

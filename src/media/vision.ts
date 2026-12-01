@@ -3,7 +3,7 @@ import type { Database } from "../db/db.ts";
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { clampThinkingLevel, contentText, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
-import type { BotApi } from "../telegram/api.ts";
+import type { MediaSource } from "../transport/types.ts";
 import type { BotConfig } from "../config.ts";
 import { classifyPiProviderFailure, type PiProviderFailureCategory } from "../agent/model-runtime.ts";
 import { appendMediaUpdateEvents } from "../db/message-events.ts";
@@ -109,7 +109,7 @@ export function createPiVisionExecutor(
 const inFlight = new Map<string, Promise<string | null>>();
 export function ensureVision(
 	db: Database,
-	api: BotApi,
+	mediaSource: MediaSource,
 	fileUniqueId: string,
 	executor: VisionExecutor,
 	options: EnsureVisionOptions,
@@ -126,7 +126,7 @@ export function ensureVision(
 				? "sticker"
 				: "photo";
 		const run = async () => {
-			const prepared = await prepareMediaImages(db, api, fileUniqueId, options);
+			const prepared = await prepareMediaImages(db, mediaSource, fileUniqueId, options);
 			const result = prepared.ok
 				? await executor.describe({
 						kind,

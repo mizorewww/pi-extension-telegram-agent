@@ -29,7 +29,6 @@ import {
 	type MessageEvent,
 } from "../db/message-events.ts";
 import {
-	ensureStickerCatalog,
 	stickerCatalogSnapshot,
 	type StickerCatalogSnapshot,
 	batchStickerCandidates,
@@ -44,7 +43,7 @@ import type { ContextComposition, RuntimeControlSnapshot } from "../observabilit
 import { WorkBox } from "../sandbox/box.ts";
 import type { TaskManager } from "../tasks/manager.ts";
 import { TelegramTypingLease } from "../telegram/activity.ts";
-import { type BotApi, groupReactionAllowlist } from "../telegram/api.ts";
+import type { TransportAdapter } from "../transport/types.ts";
 import { describeCrons, removeCron, tickCrons, type CronJob } from "./cron.ts";
 import { buildSystemPrompt, CACHE_SCHEMA_VERSION, REPLY_RECOVERY_PROMPT, sha256Short } from "./prompt.ts";
 import { guardModels } from "./provider-guard.ts";
@@ -138,8 +137,8 @@ export class BotRuntime {
 	private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
 	private cronTimer: ReturnType<typeof setInterval> | null = null;
 	private lastCompact: RuntimeControlSnapshot["lastCompact"] = null;
-	private reactions: ReadonlySet<string> | null = null;
-	private readonly typing: TelegramTypingLease;
+	private readonly transport: TransportAdapter;
+	private readonly typing: TelegramTypingLease | null;
 	readonly workBox: WorkBox | null;
 
 	constructor(
@@ -148,7 +147,7 @@ export class BotRuntime {
 		private readonly config: AppConfig,
 		private readonly models: ModelRuntime,
 		private readonly deps: {
-			api: BotApi;
+			transport: TransportAdapter;
 			decider: Decider | null;
 			videoTranscoder: boolean;
 			visionExecutor?: VisionExecutor;
@@ -156,29 +155,30 @@ export class BotRuntime {
 			semantic?: SemanticIndex;
 		},
 	) {
+		this.transport = deps.transport;
 		this.workBox = bot.tools.sandbox && config.sandbox ? new WorkBox(config.sandbox) : null;
-		this.typing = new TelegramTypingLease((signal) => deps.api.sendChatAction(config.groupChatId, signal));
+		this.typing = this.transport.sendTyping
+			? new TelegramTypingLease((signal) => this.transport.sendTyping!(config.groupChatId, signal))
+			: null;
 	}
 
 	async init(): Promise<void> {
 		if (this.contextWindow() <= MIN_COMPACTION_RESERVE)
 			throw new Error("main model context window must exceed 16384 tokens");
 		await this.workBox?.ensure();
-		await ensureStickerCatalog(this.db, this.deps.api, this.bot.stickerSets);
-		this.reactions = await this.deps.api
-			.getChat(this.config.groupChatId)
-			.then(groupReactionAllowlist)
-			.catch(() => null);
+		await this.transport.init?.();
+		await this.transport.stickers.syncCatalog(this.db, this.bot.stickerSets);
 		const registry = createRegistry();
 		const tools = await buildBotRuntimeTools({
 			db: this.db,
 			bot: this.bot,
 			config: this.config,
-			...this.deps,
+			transport: this.transport,
+			videoTranscoder: this.deps.videoTranscoder,
+			semantic: this.deps.semantic,
 			box: this.workBox,
 			harness: () => this.harness,
 			conversation: () => this.conversation,
-			allowedReactions: () => this.reactions,
 			currentMessage: (_api, ctx) => this.currentMessage(ctx),
 			recordSend: (ctx) => this.recordSend(ctx),
 			resetBox: (reason) => this.resetBox(reason),
@@ -192,7 +192,7 @@ export class BotRuntime {
 					hook(GenerationTask, {
 						beforeRequest: async (request, api, ctx) => {
 							if (api.conversationId !== this.conversation.id) return;
-							this.typing.start();
+							this.typing?.start();
 							await this.admitTaskReplies(ctx);
 							const { entries } = await this.conversation.context(ctx);
 							this.requestEstimate = total(this.estimateComposition(entries));
@@ -201,7 +201,7 @@ export class BotRuntime {
 						afterResponse: (message, api) => {
 							if (api.conversationId !== this.conversation.id) return;
 							if (message.stopReason === "error" || message.stopReason === "aborted") {
-								this.typing.stop();
+								this.typing?.stop();
 								this.completedAt = Date.now();
 								this.wakeAmbient();
 							} else if (this.requestEstimate > 0) {
@@ -221,7 +221,7 @@ export class BotRuntime {
 							api.conversationId === this.conversation.id ? this.repairReply(ctx) : undefined,
 						afterRun: (_run, api) => {
 							if (api.conversationId === this.conversation.id) {
-								this.typing.stop();
+								this.typing?.stop();
 								this.completedAt = Date.now();
 								this.wakeAmbient();
 							}
@@ -314,7 +314,12 @@ export class BotRuntime {
 			if (force || state.stickerCatalog?.ids !== current.ids) state.stickerCatalog = current;
 			return state.stickerCatalog!.block;
 		}, context);
-		this.prompt = buildSystemPrompt(this.persona, this.bot.tools, catalog);
+		this.prompt = buildSystemPrompt(
+			this.persona,
+			this.bot.tools,
+			catalog,
+			this.transport.capabilities.protocolAddendum,
+		);
 	}
 
 	private state() {
@@ -467,7 +472,7 @@ export class BotRuntime {
 		const late = new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true }));
 		const settled = await Promise.all(
 			wanted.map((item) =>
-				Promise.race([prepareMediaImages(this.db, this.deps.api, item.id, options).catch(() => null), late]),
+				Promise.race([prepareMediaImages(this.db, this.transport.media, item.id, options).catch(() => null), late]),
 			),
 		);
 		return wanted.flatMap((item, index) => {
@@ -600,7 +605,7 @@ export class BotRuntime {
 		].slice(-this.config.media.maxPerTurn);
 		const work = Promise.allSettled(
 			ids.map((id) =>
-				ensureVision(this.db, this.deps.api, id, this.deps.visionExecutor!, {
+				ensureVision(this.db, this.transport.media, id, this.deps.visionExecutor!, {
 					cacheDir: join(this.config.dataDir, "media"),
 					videoTranscoder: this.deps.videoTranscoder,
 					scheduler: this.deps.visionScheduler,
@@ -756,7 +761,7 @@ export class BotRuntime {
 	private async reset(workspace: boolean): Promise<number> {
 		await this.conversation.abort(context, { background: true });
 		await this.tasks?.clear();
-		this.typing.stop();
+		this.typing?.stop();
 		await this.conversation.reset(undefined, context);
 		this.tokenScale = null; // the next model may tokenize differently
 		const epoch = await this.conversation.commit(async (tx) => {
@@ -894,7 +899,7 @@ export class BotRuntime {
 	}
 	async stop(): Promise<void> {
 		this.stopping = true;
-		this.typing.stop();
+		this.typing?.stop();
 		if (this.cronTimer) clearInterval(this.cronTimer);
 		if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
 		await this.cronRunning;

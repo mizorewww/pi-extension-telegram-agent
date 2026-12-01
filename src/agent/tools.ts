@@ -1,5 +1,20 @@
 // Provider-visible tool schemas and order are cache protocol; bump CACHE_SCHEMA_VERSION on changes.
-import { arr, bool, int, nullable, num, obj, oneOf, opt, type Static, str, union } from "@earendil-works/pi-schema";
+import {
+	arr,
+	bool,
+	int,
+	nullable,
+	num,
+	obj,
+	oneOf,
+	opt,
+	type Properties,
+	type Schema,
+	type Static,
+	str,
+	union,
+} from "@earendil-works/pi-schema";
+import type { TransportCapabilities } from "../transport/types.ts";
 import { sha256Short } from "./prompt.ts";
 
 export const SEND_SUCCESS_ACK = "ok";
@@ -10,9 +25,9 @@ export type SendComponentOutcome = "committed" | "rejected" | "unknown";
 export interface SendDegradedDetails {
 	sent: number[];
 	outcome: SendDegradedOutcome;
-	failed_component: "message" | "sticker" | "file";
+	failed_component: "message" | "sticker" | "file" | "reaction";
 	failed_outcome: SendComponentOutcome;
-	stage: "telegram_create" | "canonical_persist" | "local_effect";
+	stage: "telegram_create" | "transport_create" | "canonical_persist" | "local_effect";
 	category: string;
 }
 
@@ -220,6 +235,77 @@ export function sendToolWithFiles() {
 	};
 }
 
+export function sendToolDefinition(options: {
+	files: boolean;
+	capabilities?: Pick<
+		TransportCapabilities,
+		"markdown" | "richMarkdown" | "mentions" | "maxDocumentBytes" | "sendMessageDescription"
+	>;
+}): { name: "send"; description: string; parameters: Schema<SendParams> } {
+	const cap = options.capabilities;
+	if (
+		!cap ||
+		(cap.markdown &&
+			cap.richMarkdown &&
+			!cap.mentions &&
+			cap.sendMessageDescription === TOOL_DEFS[0].description &&
+			cap.maxDocumentBytes === 50 * 1024 * 1024)
+	) {
+		return (options.files ? sendToolWithFiles() : TOOL_DEFS[0]) as {
+			name: "send";
+			description: string;
+			parameters: Schema<SendParams>;
+		};
+	}
+	const maxDocMb = Math.max(1, Math.round(cap.maxDocumentBytes / (1024 * 1024)));
+	const props: Record<string, Properties[string]> = {
+		message: opt(
+			str({
+				maxLength: 4096,
+				description: cap.markdown
+					? "自然 Markdown；支持粗体、斜体、删除线、代码、公共 HTTP(S) 链接、列表、表格、引用。不用 HTML。"
+					: "纯文本消息（不支持 Markdown）。",
+			}),
+		),
+	};
+	if (cap.markdown && cap.richMarkdown) {
+		props.rich = SEND_BASE_PROPS.rich;
+	}
+	props.sticker = SEND_BASE_PROPS.sticker;
+	props.reply_to = SEND_BASE_PROPS.reply_to;
+	props.reaction = opt(
+		str({
+			maxLength: 16,
+			description: "群聊支持的 reaction 表情，必须配 reply_to；被点名时不能代替文字回复。",
+		}),
+	);
+	if (cap.mentions) {
+		props.mentions = opt(
+			arr(str({ minLength: 1, maxLength: 64 }), {
+				minItems: 1,
+				maxItems: 5,
+				description: "需要 @ 提及的群成员用户 ID 或群内别名（如 u12）；不能 @ 全体成员。",
+			}),
+		);
+	}
+	if (options.files) {
+		props.files = opt(
+			arr(
+				obj({
+					path: str({ description: "/work 下的文件路径；先生成再发送" }),
+					as: opt(oneOf(["auto", "photo", "document"])),
+				}),
+				{ minItems: 1, maxItems: 10, description: `文件 ≤${maxDocMb} MB；多图合为相册` },
+			),
+		);
+	}
+	return {
+		name: "send",
+		description: cap.sendMessageDescription || TOOL_DEFS[0].description,
+		parameters: obj(props) as unknown as Schema<SendParams>,
+	};
+}
+
 /** tg_messages plus semantic recall over indexed conversation windows (semantic config). */
 export function messagesToolWithSemantic() {
 	const base = CODEMODE_TOOL_DEFS[0];
@@ -275,7 +361,9 @@ export function taskToolDefinition(workflows: readonly string[]) {
 	};
 }
 
-export type SendParams = Static<ReturnType<typeof sendToolWithFiles>["parameters"]>;
+export type SendParams = Static<ReturnType<typeof sendToolWithFiles>["parameters"]> & {
+	mentions?: string[];
+};
 export type SendFile = NonNullable<SendParams["files"]>[number];
 export type MessagesParams = Static<ReturnType<typeof messagesToolWithSemantic>["parameters"]>;
 export type SearchParams = Static<(typeof TOOL_DEFS)[1]["parameters"]>;

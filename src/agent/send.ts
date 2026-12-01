@@ -5,6 +5,7 @@ import { groupMessage } from "../db/message-events.ts";
 import { fileIdFor } from "../media/local-cache.ts";
 import { log } from "../observability/log.ts";
 import { BoxError, type WorkBox } from "../sandbox/box.ts";
+import type { PreparedFiles } from "../transport/types.ts";
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import {
@@ -45,35 +46,47 @@ interface SendFailure {
 const PHOTO_MAX_BYTES = 10 * 1024 * 1024;
 const DOCUMENT_MAX_BYTES = 50 * 1024 * 1024;
 const PHOTO_EXTENSION = /\.(jpe?g|png|webp)$/i;
+const PHOTO_WITH_GIF_EXTENSION = /\.(jpe?g|png|webp|gif)$/i;
 
-interface PreparedFiles {
-	photos: { name: string; bytes: Uint8Array }[];
-	documents: { name: string; bytes: Uint8Array }[];
+export interface PrepareFilesOptions {
+	maxPhotoBytes?: number;
+	maxDocumentBytes?: number;
+	allowGifPhoto?: boolean;
 }
 
 /**
  * Copy every requested file out of the box before anything is sent, so a missing or oversized
  * file is a retryable error instead of a half-delivered send.
  */
-async function prepareFiles(files: readonly SendFile[] | undefined, box: WorkBox | null): Promise<PreparedFiles> {
+export async function prepareFiles(
+	files: readonly SendFile[] | undefined,
+	box: WorkBox | null,
+	options: PrepareFilesOptions = {},
+): Promise<PreparedFiles> {
 	const prepared: PreparedFiles = { photos: [], documents: [] };
 	if (!files || files.length === 0) return prepared;
 	if (!box) throw new Error("files need a work box, and this bot has none");
+	const maxPhotoBytes = options.maxPhotoBytes ?? PHOTO_MAX_BYTES;
+	const maxDocumentBytes = options.maxDocumentBytes ?? DOCUMENT_MAX_BYTES;
+	const photoExt = options.allowGifPhoto ? PHOTO_WITH_GIF_EXTENSION : PHOTO_EXTENSION;
+	const maxPhotoMb = Math.max(1, Math.round(maxPhotoBytes / (1024 * 1024)));
 	for (const file of files) {
 		let copy: Awaited<ReturnType<WorkBox["copyOut"]>>;
 		try {
-			copy = await box.copyOut(file.path, DOCUMENT_MAX_BYTES);
+			copy = await box.copyOut(file.path, maxDocumentBytes);
 		} catch (error) {
 			throw new Error(`file ${file.path}: ${error instanceof BoxError ? error.message : "copy failed"}`);
 		}
 		try {
 			const name = basename(copy.hostPath);
 			const bytes = new Uint8Array(readFileSync(copy.hostPath));
-			const photoCapable = PHOTO_EXTENSION.test(name) && copy.size <= PHOTO_MAX_BYTES;
+			const photoCapable = photoExt.test(name) && copy.size <= maxPhotoBytes;
 			if (file.as === "photo" && !photoCapable)
-				throw new Error(`file ${file.path}: photos must be jpg/png/webp up to 10 MB; use as: "document"`);
+				throw new Error(
+					`file ${file.path}: photos must be ${options.allowGifPhoto ? "jpg/png/webp/gif" : "jpg/png/webp"} up to ${maxPhotoMb} MB; use as: "document"`,
+				);
 			const asPhoto = file.as === "photo" || ((file.as ?? "auto") === "auto" && photoCapable);
-			(asPhoto ? prepared.photos : prepared.documents).push({ name, bytes });
+			(asPhoto ? prepared.photos : prepared.documents).push({ name, bytes, as: file.as });
 		} finally {
 			copy.cleanup();
 		}
@@ -134,11 +147,15 @@ function preflight(
 	throw new Error(`candidate invariant violated: sticker ${params.sticker} is not sendable by this bot (no file_id)`);
 }
 
-export async function executeAgentSend(requested: SendParams, context: AgentSendContext) {
+export async function executeAgentSend(
+	requested: SendParams,
+	context: AgentSendContext,
+	preloadedFiles?: PreparedFiles,
+) {
 	const { params, stickerFileId } = preflight(requested, context);
 	let files: PreparedFiles;
 	try {
-		files = await prepareFiles(params.files, context.box);
+		files = preloadedFiles ?? (await prepareFiles(params.files, context.box));
 	} catch (error) {
 		log.warn("agent_send", "preflight_failed", {
 			category: "file_unavailable",

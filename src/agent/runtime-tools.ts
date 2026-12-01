@@ -25,20 +25,20 @@ import { fileIdFor, MEDIA_DOWNLOAD_MAX_BYTES } from "../media/local-cache.ts";
 import { log } from "../observability/log.ts";
 import type { WorkBox } from "../sandbox/box.ts";
 import { TaskManager } from "../tasks/manager.ts";
-import type { BotApi } from "../telegram/api.ts";
+import type { TransportAdapter } from "../transport/types.ts";
 import { queryMessages, semanticMessages } from "../tools/messages.ts";
 import type { SemanticIndex } from "../tools/semantic.ts";
 import { runTinyFishTool } from "../tools/search.ts";
 import { addCron, describeCrons, removeCron } from "./cron.ts";
 import { telegramCodemode } from "./extensions/codemode.ts";
-import { executeAgentSend } from "./send.ts";
+import { prepareFiles } from "./send.ts";
 import {
 	CODEMODE_TOOL_DEFS,
 	CRON_TOOL_DEF,
 	messagesToolWithSemantic,
 	JOB_TOOL_DEF,
 	MAX_SENDS_PER_TURN,
-	sendToolWithFiles,
+	sendToolDefinition,
 	TOOL_DEFS,
 	taskToolDefinition,
 	type SendParams,
@@ -48,14 +48,13 @@ export interface BotRuntimeToolHost {
 	db: Database;
 	bot: BotConfig;
 	config: AppConfig;
-	api: BotApi;
+	transport: TransportAdapter;
 	videoTranscoder: boolean;
 	box: WorkBox | null;
 	/** Present when semantic recall is configured; tg_messages then offers semantic search. */
 	semantic?: SemanticIndex;
 	harness(): Harness;
 	conversation(): Conversation;
-	allowedReactions(): ReadonlySet<string> | null;
 	currentMessage(api: ToolExecutionApi, context: Context): Promise<number | null>;
 	recordSend(context: Context): Promise<void>;
 	resetBox(reason: "tool"): Promise<void>;
@@ -89,16 +88,30 @@ async function send(host: BotRuntimeToolHost, params: SendParams, api: ToolExecu
 		}, context);
 	}
 	context.abortSignal?.throwIfAborted();
-	const result = await executeAgentSend(params, {
+	const triggerMessageId = await host.currentMessage(api, context);
+	let preparedFiles: Awaited<ReturnType<typeof prepareFiles>>;
+	try {
+		preparedFiles = await prepareFiles(params.files, host.box, {
+			maxPhotoBytes: host.transport.capabilities.maxPhotoBytes,
+			maxDocumentBytes: host.transport.capabilities.maxDocumentBytes,
+			allowGifPhoto: host.transport.capabilities.platform === "onebot",
+		});
+	} catch (error) {
+		log.warn("agent_send", "preflight_failed", {
+			category: "file_unavailable",
+			trigger_message_id: triggerMessageId,
+		});
+		throw error;
+	}
+	const result = await host.transport.send(params, preparedFiles, {
 		db: host.db,
-		api: host.api,
 		chatId: host.config.groupChatId,
-		allowedReactions: host.allowedReactions(),
 		box: host.box,
-		triggerMessageId: await host.currentMessage(api, context),
+		triggerMessageId,
+		signal: context.abortSignal,
 	});
 	if ("outcome" in result.details || result.details.sent.length) {
-		// A failed local receipt cannot make a committed/unknown Telegram create retryable.
+		// A failed local receipt cannot make a committed/unknown transport create retryable.
 		try {
 			await host.recordSend(context);
 		} catch {
@@ -114,16 +127,21 @@ async function download(host: BotRuntimeToolHost, messageId: number, signal?: Ab
 		? (JSON.parse(row.media) as { kind: string; file_unique_id: string; file_size?: number })
 		: null;
 	if (!media) throw new Error("message has no attachment");
-	if ((media.file_size ?? 0) > MEDIA_DOWNLOAD_MAX_BYTES) throw new Error("Telegram downloads are limited to 20 MB");
+	if ((media.file_size ?? 0) > MEDIA_DOWNLOAD_MAX_BYTES) throw new Error("Attachment downloads are limited to 20 MB");
 	const fileId = fileIdFor(host.db, media.file_unique_id);
 	if (!fileId) throw new Error("attachment is unavailable to this bot");
-	const file = await host.api.getFile(fileId, signal);
-	if (!file.file_path) throw new Error("Telegram file is unavailable");
-	const bytes = await host.api.downloadFile(file.file_path, signal);
+	const downloaded = await host.transport.media.download(
+		{ fileId, fileUniqueId: media.file_unique_id, maxBytes: MEDIA_DOWNLOAD_MAX_BYTES },
+		signal,
+	);
 	signal?.throwIfAborted();
-	const extension = /\.[A-Za-z0-9]{1,8}$/.exec(file.file_path)?.[0] ?? "";
-	const path = await host.box!.writeFile(`inbox/${messageId}${extension}`, bytes);
-	return { path, size: bytes.byteLength, kind: media.kind };
+	const extension = downloaded.extension
+		? downloaded.extension.startsWith(".")
+			? downloaded.extension
+			: `.${downloaded.extension}`
+		: "";
+	const path = await host.box!.writeFile(`inbox/${messageId}${extension}`, downloaded.bytes);
+	return { path, size: downloaded.bytes.byteLength, kind: media.kind };
 }
 
 export async function buildBotRuntimeTools(
@@ -133,7 +151,7 @@ export async function buildBotRuntimeTools(
 	if (host.bot.tools.send)
 		tools.push(
 			defineTool({
-				...(host.box ? sendToolWithFiles() : TOOL_DEFS[0]),
+				...sendToolDefinition({ files: Boolean(host.box), capabilities: host.transport.capabilities }),
 				executionMode: "sequential",
 				replay: "unsafe",
 				execute: (args, api, context) => send(host, args, api, context),
@@ -321,5 +339,6 @@ export async function buildBotRuntimeTools(
 		}),
 	);
 	if (tasks) extensions.push(tasks.extension);
+	if (host.transport.extensions) extensions.push(...host.transport.extensions());
 	return { extensions, tasks };
 }
