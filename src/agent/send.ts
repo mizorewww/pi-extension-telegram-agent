@@ -81,11 +81,183 @@ async function prepareFiles(files: readonly SendFile[] | undefined, box: WorkBox
 	return prepared;
 }
 
+function maskCodeRegions(raw: string): { masked: string; restore: (text: string) => string } {
+	const chunks: string[] = [];
+	const tokens: [string, string][] = [];
+	const pushMasked = (code: string) => {
+		const token = `\x00CODE_MASK_${tokens.length}\x00`;
+		tokens.push([token, code]);
+		chunks.push(token);
+	};
+
+	let i = 0;
+	const len = raw.length;
+	while (i < len) {
+		if (i === 0 || raw[i - 1] === "\n") {
+			const lineEnd = raw.indexOf("\n", i);
+			const endOfLine = lineEnd === -1 ? len : lineEnd;
+			const line = raw.slice(i, endOfLine);
+			const fenceMatch = line.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+			if (fenceMatch && !(fenceMatch[1]![0] === "`" && fenceMatch[2]!.includes("`"))) {
+				const fenceChar = fenceMatch[1]![0]!;
+				const fenceLen = fenceMatch[1]!.length;
+				let pos = lineEnd === -1 ? len : lineEnd + 1;
+				while (pos < len) {
+					const nextNl = raw.indexOf("\n", pos);
+					const segEnd = nextNl === -1 ? len : nextNl;
+					const trimmed = raw.slice(pos, segEnd).trim();
+					if (trimmed.length >= fenceLen && [...trimmed].every((ch) => ch === fenceChar)) {
+						pos = segEnd;
+						break;
+					}
+					pos = nextNl === -1 ? len : nextNl + 1;
+				}
+				pushMasked(raw.slice(i, pos));
+				i = pos;
+				continue;
+			}
+		}
+
+		if (raw[i] === "`") {
+			let tickEnd = i;
+			while (tickEnd < len && raw[tickEnd] === "`") tickEnd++;
+			const tickCount = tickEnd - i;
+			let search = tickEnd;
+			let closeEnd = -1;
+			while (search < len) {
+				if (raw[search] === "\n" && raw[search + 1] === "\n") break;
+				if (raw[search] === "`") {
+					let runEnd = search;
+					while (runEnd < len && raw[runEnd] === "`") runEnd++;
+					if (runEnd - search === tickCount) {
+						closeEnd = runEnd;
+						break;
+					}
+					search = runEnd;
+					continue;
+				}
+				search++;
+			}
+			if (closeEnd !== -1) {
+				pushMasked(raw.slice(i, closeEnd));
+				i = closeEnd;
+				continue;
+			}
+			chunks.push(raw.slice(i, tickEnd));
+			i = tickEnd;
+			continue;
+		}
+
+		chunks.push(raw[i]!);
+		i++;
+	}
+
+	return {
+		masked: chunks.join(""),
+		restore(text: string) {
+			let out = text;
+			for (const [token, original] of tokens) {
+				out = out.replace(token, () => original);
+			}
+			return out;
+		},
+	};
+}
+
+/**
+ * Strip leaked XML tool-call markup (e.g. `reply_to</arg_key><arg_value>12345`) outside fenced
+ * code blocks and inline code spans, and extract a leaked numeric `reply_to` if present.
+ */
+export function stripLeakedToolMarkup(raw: string): { text: string; leakedReplyTo: number | null; stripped: boolean } {
+	if (!raw) return { text: raw, leakedReplyTo: null, stripped: false };
+	const { masked, restore } = maskCodeRegions(raw);
+	let working = masked;
+
+	let leakedReplyTo: number | null = null;
+	const replyPatterns = [
+		/(?:<arg_key>\s*)?reply_to\s*<\/arg_key>\s*<arg_value>\s*(\d+)\s*(?:<\/arg_value>)?/i,
+		/<parameter\s+name=["']reply_to["']>\s*(\d+)\s*<\/parameter>/i,
+	];
+	for (const pattern of replyPatterns) {
+		const match = pattern.exec(working);
+		if (match?.[1]) {
+			const parsed = Number(match[1]);
+			if (Number.isSafeInteger(parsed) && parsed > 0) {
+				leakedReplyTo = parsed;
+				break;
+			}
+		}
+	}
+
+	const before = working;
+	working = working
+		.replace(/<tool_call>[\s\S]*?(?:<\/tool_call>|$)/gi, "")
+		.replace(/<arg_key>[\s\S]*?<\/arg_key>\s*<arg_value>[\s\S]*?(?:<\/arg_value>|$)/gi, "")
+		.replace(/(?:^|\n)[ \t]*(?:[a-z_][a-z0-9_]*)?\s*<\/arg_key>\s*<arg_value>[\s\S]*?(?:<\/arg_value>|$)/gi, "")
+		.replace(/(?:[a-z_][a-z0-9_]*)?\s*<\/arg_key>\s*<arg_value>[\s\S]*?(?:<\/arg_value>|$)/gi, "")
+		.replace(/<parameter\s+name=["'][a-z_][a-z0-9_]*["']>[\s\S]*?(?:<\/parameter>|$)/gi, "")
+		.replace(/<\/?(?:arg_key|arg_value|tool_call|parameter)[^>]*>/gi, "");
+
+	const stripped = working !== before;
+	if (!stripped) return { text: raw, leakedReplyTo, stripped: false };
+	const cleaned = working.replace(/[ \t]+\n/g, "\n").trim();
+	return { text: restore(cleaned), leakedReplyTo, stripped: true };
+}
+
+/**
+ * Sanitize outbound `SendParams` against leaked tool XML tags and rescue a leaked `reply_to` ID
+ * only when `params.reply_to` was omitted and `canReplyTo(id)` confirms the target exists.
+ */
+export function sanitizeOutboundParams(
+	params: SendParams,
+	canReplyTo?: (id: number) => boolean,
+): { params: SendParams; rescuedReplyTo: number | null; stripped: boolean } {
+	let message = params.message;
+	let rich = params.rich;
+	let replyTo = params.reply_to;
+	let rescuedReplyTo: number | null = null;
+	let stripped = false;
+
+	if (typeof message === "string") {
+		const cleaned = stripLeakedToolMarkup(message);
+		message = cleaned.text || undefined;
+		stripped = stripped || cleaned.stripped;
+		if (replyTo == null && cleaned.leakedReplyTo != null && (!canReplyTo || canReplyTo(cleaned.leakedReplyTo))) {
+			replyTo = cleaned.leakedReplyTo;
+			rescuedReplyTo = cleaned.leakedReplyTo;
+		}
+	}
+	if (typeof rich === "string") {
+		const cleaned = stripLeakedToolMarkup(rich);
+		rich = cleaned.text || undefined;
+		stripped = stripped || cleaned.stripped;
+		if (replyTo == null && cleaned.leakedReplyTo != null && (!canReplyTo || canReplyTo(cleaned.leakedReplyTo))) {
+			replyTo = cleaned.leakedReplyTo;
+			rescuedReplyTo = cleaned.leakedReplyTo;
+		}
+	}
+
+	return {
+		params: { ...params, message, rich, reply_to: replyTo },
+		rescuedReplyTo,
+		stripped,
+	};
+}
+
 /** Reject before any network call; returns the params to send and the sticker file_id, if any. */
 function preflight(
 	params: SendParams,
 	context: AgentSendContext,
 ): { params: SendParams; stickerFileId: string | null } {
+	const hadExplicitReplyTo = params.reply_to != null;
+	const sanitized = sanitizeOutboundParams(params, (id) => Boolean(groupMessage(context.db, context.chatId, id)));
+	params = sanitized.params;
+	if (sanitized.stripped) {
+		log.warn("agent_send", "sanitized_tool_markup", {
+			rescued_reply_to: sanitized.rescuedReplyTo != null,
+			trigger_message_id: context.triggerMessageId,
+		});
+	}
 	const reject = (category: string, message: string, fields: Record<string, unknown> = {}): never => {
 		log.warn("agent_send", "preflight_failed", {
 			category,
@@ -97,7 +269,7 @@ function preflight(
 	if (!params.message && !params.rich && !params.sticker && !params.reaction && !params.files?.length)
 		reject("empty_payload", "send requires at least one of message, rich, sticker, files or reaction");
 	if (params.message && params.rich) reject("message_and_rich", "use either message or rich, not both");
-	if (params.reaction != null && params.reply_to == null)
+	if (params.reaction != null && !hadExplicitReplyTo)
 		reject("reaction_without_target", "reaction requires reply_to: the reaction lands on the replied message");
 	if (params.reaction != null && !isReactionEmoji(params.reaction, context.allowedReactions)) {
 		// Decoration must not cost a whole extra provider turn: drop it when there is content.
