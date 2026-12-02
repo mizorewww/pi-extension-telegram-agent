@@ -6,6 +6,7 @@ import { estimateContextTokens, estimateMessageTokens, estimateTextTokens } from
 import { clampThinkingLevel, contentText } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
+	CompactionTask,
 	Harness,
 	configure,
 	createRegistry,
@@ -45,6 +46,7 @@ import { WorkBox } from "../sandbox/box.ts";
 import type { TaskManager } from "../tasks/manager.ts";
 import { TelegramTypingLease } from "../telegram/activity.ts";
 import { type BotApi, groupReactionAllowlist } from "../telegram/api.ts";
+import { summarizeChat } from "./compaction.ts";
 import { describeCrons, removeCron, tickCrons, type CronJob } from "./cron.ts";
 import { buildSystemPrompt, CACHE_SCHEMA_VERSION, REPLY_RECOVERY_PROMPT, sha256Short } from "./prompt.ts";
 import { guardModels } from "./provider-guard.ts";
@@ -226,6 +228,14 @@ export class BotRuntime {
 								this.wakeAmbient();
 							}
 							return undefined;
+						},
+					}),
+					hook(CompactionTask, {
+						beforeCompact: (compaction, api, ctx) => {
+							const model = api.models.getModel(this.bot.provider, this.bot.model);
+							return api.conversationId === this.conversation.id && model
+								? summarizeChat(compaction, api, ctx, model, this.bot.name, Math.floor(0.8 * MIN_COMPACTION_RESERVE))
+								: undefined;
 						},
 					}),
 				],
