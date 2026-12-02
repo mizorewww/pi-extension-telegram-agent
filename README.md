@@ -68,6 +68,17 @@ sudo telegram-agent logs
 sudo telegram-agent debug --since 30m
 ```
 
+服务器需要代理才能访问 Telegram 或模型 provider 时，用 Node 原生的环境变量代理，它覆盖 daemon 的全部出站请求（Telegram、Pi provider、搜索）。`sudo systemctl edit telegram-agent` 写入：
+
+```ini
+[Service]
+Environment=NODE_USE_ENV_PROXY=1
+Environment=HTTPS_PROXY=http://127.0.0.1:7890
+Environment=NO_PROXY=localhost,127.0.0.1
+```
+
+保存后 `sudo telegram-agent restart`。这份 drop-in 在升级重装后仍然保留。
+
 再次执行安装命令即可升级。已有配置会进入向导供你审阅；自动化部署可使用 `sudo bash /tmp/pi-telegram-agent-install.sh v1.2.0 --non-interactive`，由预检验证现有配置。
 
 | 内容 | 位置与所有者 |

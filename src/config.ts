@@ -114,7 +114,6 @@ export const configSchema = obj({
 	raw_update_retention_days: opt(num({ minimum: 1, maximum: 3650 })),
 	message_event_retention_days: opt(num({ minimum: 1, maximum: 3650 })),
 	telegram_admins: opt(arr(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), { uniqueItems: true })),
-	telegram_proxy: opt(text),
 });
 const configValidator = compile(configSchema);
 export type TelegramConfigInput = Static<typeof configSchema>;
@@ -184,8 +183,6 @@ export interface AppConfig {
 	retention: RetentionConfig;
 	/** Deny-by-default allowlist for mutating Telegram control commands. */
 	telegramAdmins: TelegramAdmin[];
-	/** Optional HTTP(S) CONNECT proxy URL for Telegram Bot API calls. */
-	telegramProxy?: string;
 }
 
 export class ConfigError extends Error {
@@ -229,38 +226,6 @@ function validTimeZone(zone: string): boolean {
 	} catch {
 		return false;
 	}
-}
-
-function isLoopbackHost(hostname: string): boolean {
-	const normalized = hostname.replace(/^\[|\]$/g, "").toLowerCase();
-	return normalized === "localhost" || normalized === "::1" || normalized.startsWith("127.");
-}
-
-function validateHttpProxyUrl(value: string, fromConfigFile: boolean): string | null {
-	let parsed: URL;
-	try {
-		parsed = new URL(value);
-	} catch {
-		return "[config] telegram_proxy: must be a valid http:// or https:// URL";
-	}
-	if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname) {
-		return "[config] telegram_proxy: must be a valid http:// or https:// URL";
-	}
-	if (parsed.username || parsed.password) {
-		try {
-			decodeURIComponent(parsed.username);
-			decodeURIComponent(parsed.password);
-		} catch {
-			return "[config] telegram_proxy: invalid percent-encoding in proxy credentials";
-		}
-		if (fromConfigFile) {
-			return "[config] telegram_proxy: put credential-bearing proxy URLs in .env, not telegram.config.ts";
-		}
-		if (parsed.protocol !== "https:" && !isLoopbackHost(parsed.hostname)) {
-			return "[config] telegram_proxy: non-loopback proxy URLs with credentials must use https://";
-		}
-	}
-	return null;
 }
 
 function splitModelRef(ref: string): { provider: string; model: string } {
@@ -314,14 +279,6 @@ function validate(
 	if (!identityOnly && !env[raw.token_env]) errors.push(`[config] token_env: missing env key ${raw.token_env}`);
 	if (raw.timezone !== undefined && !validTimeZone(raw.timezone.trim()))
 		errors.push("[config] timezone: must be a valid IANA time zone (e.g. Asia/Singapore or UTC)");
-	const rawProxy = raw.telegram_proxy?.trim();
-	const envProxy = env.telegram_proxy?.trim();
-	const proxyError = rawProxy
-		? validateHttpProxyUrl(rawProxy, true)
-		: envProxy
-			? validateHttpProxyUrl(envProxy, false)
-			: null;
-	if (proxyError) errors.push(proxyError);
 	const persona = resolvePath(rootDir, raw.persona_path);
 	if (!existsSync(persona) || !statSync(persona).isFile())
 		errors.push("[config] persona_path: persona must be a readable file");
@@ -437,7 +394,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		errors.push('[config] tools.search: needs "tiny_fish_api_key" in .env');
 	if (errors.length > 0) throw new ConfigError(errors);
 
-	const telegramProxy = trim(raw.telegram_proxy) || trim(env.telegram_proxy) || undefined;
 	const dataDir = resolve(options.stateDir ?? stateDirectory());
 	return {
 		configDir: rootDir,
@@ -462,7 +418,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 			messageEventDays: raw.message_event_retention_days ?? 365,
 		},
 		telegramAdmins: raw.telegram_admins ?? [],
-		...(telegramProxy ? { telegramProxy } : {}),
 	};
 }
 
