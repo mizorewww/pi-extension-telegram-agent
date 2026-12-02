@@ -16,7 +16,6 @@ import {
 	hook,
 	InboxDoc,
 	LiveDoc,
-	type CompactionStatus,
 	type Conversation,
 	type EntryRecord,
 } from "@earendil-works/pi-durable";
@@ -47,8 +46,8 @@ import { WorkBox } from "../sandbox/box.ts";
 import type { TaskManager } from "../tasks/manager.ts";
 import { TelegramTypingLease } from "../telegram/activity.ts";
 import { type BotApi, groupReactionAllowlist } from "../telegram/api.ts";
+import { summarizeChat } from "./compaction.ts";
 import { describeCrons, removeCron, tickCrons, type CronJob } from "./cron.ts";
-import { summarizeChatCompaction } from "./compaction.ts";
 import { buildSystemPrompt, CACHE_SCHEMA_VERSION, REPLY_RECOVERY_PROMPT, sha256Short } from "./prompt.ts";
 import { guardModels } from "./provider-guard.ts";
 import { buildBotRuntimeTools } from "./runtime-tools.ts";
@@ -120,11 +119,6 @@ function pendingInput(pending: Record<string, string>, budget: number) {
 }
 const metadata = (entry: EntryRecord) =>
 	entry.data as { messageId?: number; required?: number[]; phase?: string; stickerNote?: string } | undefined;
-
-/** True when a blocking or manual compaction is active; background compactions never gate ambient chat. */
-export function hasForegroundCompaction(compactions: readonly CompactionStatus[] | undefined): boolean {
-	return Boolean(compactions?.some((item) => item.blocking || item.trigger === "manual"));
-}
 
 export class BotRuntime {
 	private harness!: Harness;
@@ -237,16 +231,11 @@ export class BotRuntime {
 						},
 					}),
 					hook(CompactionTask, {
-						beforeCompact: async (compaction, api, ctx) => {
-							if (api.conversationId !== this.conversation.id || this.bot.compactionStyle !== "chat") return undefined;
-							return summarizeChatCompaction({
-								compaction,
-								api,
-								ctx,
-								modelRef: { provider: this.bot.provider, model: this.bot.model },
-								botName: this.bot.name,
-								reserveTokens: MIN_COMPACTION_RESERVE,
-							});
+						beforeCompact: (compaction, api, ctx) => {
+							const model = api.models.getModel(this.bot.provider, this.bot.model);
+							return api.conversationId === this.conversation.id && model
+								? summarizeChat(compaction, api, ctx, model, this.bot.name, Math.floor(0.8 * MIN_COMPACTION_RESERVE))
+								: undefined;
 						},
 					}),
 				],
@@ -267,29 +256,22 @@ export class BotRuntime {
 				})),
 				registry,
 				env: () => this.workBox?.env,
-				settings: () => {
-					const threshold = Math.max(1, this.contextWindow() - MIN_COMPACTION_RESERVE);
-					const backgroundTokens =
-						this.bot.compactionBackgroundTokens > 0
-							? Math.max(0, Math.min(this.bot.compactionBackgroundTokens, threshold - 1))
-							: 0;
-					return {
-						stream: { cacheRetention: this.bot.cacheRetention, timeoutMs: this.bot.providerTimeoutMs, maxRetries: 0 },
-						retry: { enabled: this.bot.providerRetries > 0, maxRetries: this.bot.providerRetries, baseDelayMs: 10_000 },
-						compaction: {
-							enabled: true,
-							reserveTokens: MIN_COMPACTION_RESERVE,
-							keepRecentTokens: Math.min(
-								this.bot.compactionKeepRecent,
-								Math.floor((this.displayContextWindow() - MIN_COMPACTION_RESERVE) / 2),
-							),
-							backgroundTokens,
-						},
-						afterFailedRun: "continue",
-						steeringMode: "all",
-						followUpMode: "all",
-					};
-				},
+				settings: () => ({
+					stream: { cacheRetention: this.bot.cacheRetention, timeoutMs: this.bot.providerTimeoutMs, maxRetries: 0 },
+					retry: { enabled: this.bot.providerRetries > 0, maxRetries: this.bot.providerRetries, baseDelayMs: 10_000 },
+					compaction: {
+						enabled: true,
+						reserveTokens: MIN_COMPACTION_RESERVE,
+						keepRecentTokens: Math.min(
+							this.bot.compactionKeepRecent,
+							Math.floor((this.displayContextWindow() - MIN_COMPACTION_RESERVE) / 2),
+						),
+						backgroundTokens: 0,
+					},
+					afterFailedRun: "continue",
+					steeringMode: "all",
+					followUpMode: "all",
+				}),
 				onReport: (report) =>
 					log.error("agent", "pi_runtime_failure", {
 						kind: report.kind,
@@ -393,7 +375,7 @@ export class BotRuntime {
 		if (this.stopping) return "stopping";
 		const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
 		if (this.changing || live?.run) return "busy";
-		if (hasForegroundCompaction(live?.compactions)) return "compacting";
+		if (live?.compactions?.length) return "compacting";
 		return Date.now() - this.completedAt < this.bot.cooldownMs ? "cooldown" : "idle";
 	}
 
@@ -519,8 +501,8 @@ export class BotRuntime {
 			const state = await tx.doc(TelegramState, this.conversation.id);
 			if (this.stopping || this.changing || state.epoch !== epoch) return "skipped_stopping";
 			const live = await tx.doc(LiveDoc, this.conversation.id);
-			// A turn or foreground compaction started while the decider ran; background compaction never blocks ambient chat.
-			if (source === "ambient" && (live.run || hasForegroundCompaction(live.compactions))) {
+			// A turn started while the decider ran; this message waits for it to finish.
+			if (source === "ambient" && (live.run || live.compactions?.length)) {
 				this.ambientPending = trigger;
 				return "skipped_busy";
 			}
@@ -767,22 +749,18 @@ export class BotRuntime {
 		const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
 		if (live?.run || live?.compactions?.length) return { ok: false, code: "busy" };
 		const tokensBefore = estimateContextTokens((await this.conversation.context(context)).messages).tokens;
-		try {
-			const result = await this.harness.waitForTask(await this.conversation.compact(undefined, context), context);
-			const outcome = result.state.outcome;
-			const summary = outcome.status === "completed" ? outcome.result : undefined;
-			if (summary && summary.entryId == null && summary.submissionId == null)
-				return { ok: false, code: "nothing_to_compact" };
-			const placement =
-				summary?.submissionId == null
-					? undefined
-					: await (await this.harness.submission(summary.submissionId, context))!.wait(context);
-			const ok = summary?.entryId != null || placement?.status === "done";
-			this.lastCompact = { at: Date.now(), outcome: ok ? "ok" : "failed" };
-			return ok ? { ok: true, epoch: (await this.state())!.epoch, tokensBefore } : { ok: false, code: "failed" };
-		} finally {
-			this.wakeAmbient();
-		}
+		const result = await this.harness.waitForTask(await this.conversation.compact(undefined, context), context);
+		const outcome = result.state.outcome;
+		const summary = outcome.status === "completed" ? outcome.result : undefined;
+		if (summary && summary.entryId == null && summary.submissionId == null)
+			return { ok: false, code: "nothing_to_compact" };
+		const placement =
+			summary?.submissionId == null
+				? undefined
+				: await (await this.harness.submission(summary.submissionId, context))!.wait(context);
+		const ok = summary?.entryId != null || placement?.status === "done";
+		this.lastCompact = { at: Date.now(), outcome: ok ? "ok" : "failed" };
+		return ok ? { ok: true, epoch: (await this.state())!.epoch, tokensBefore } : { ok: false, code: "failed" };
 	}
 
 	private async reset(workspace: boolean): Promise<number> {

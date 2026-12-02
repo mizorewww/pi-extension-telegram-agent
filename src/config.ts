@@ -34,8 +34,6 @@ export const DEFAULT_SEMANTIC_DIMENSIONS = 768;
 type CacheRetention = "none" | "short" | "long";
 /** "off": placeholders only; "hybrid": the chat model describes each new medium once as text. */
 export type MediaMode = "off" | "hybrid";
-/** "default": Pi's built-in summary prompt; "chat": group-chat companion summary prompt. */
-export type CompactionStyle = "default" | "chat";
 
 const text = str({ pattern: "\\S" });
 const positive = num({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER });
@@ -60,8 +58,6 @@ export const configSchema = obj({
 	compaction_threshold: opt(positive),
 	compaction_keep_recent: opt(positive),
 	compaction_model: opt(modelRef),
-	compaction_style: opt(oneOf(["default", "chat"])),
-	compaction_background_tokens: opt(num({ minimum: 0 })),
 	cooldown_ms: opt(num({ minimum: 0 })),
 	provider_timeout_ms: opt(num({ minimum: 1000, maximum: 3_600_000 })),
 	provider_retries: opt(int({ minimum: 0, maximum: 5 })),
@@ -155,10 +151,6 @@ export interface BotConfig {
 	compactionKeepRecent: number;
 	/** Writes compaction summaries instead of the chat model; null: the chat model does. */
 	compactionModel: { provider: string; model: string } | null;
-	/** "default": Pi's built-in summary prompt; "chat": group-chat companion summary prompt. */
-	compactionStyle: CompactionStyle;
-	/** Start background compaction this many tokens below compactionThreshold; 0 disables it. */
-	compactionBackgroundTokens: number;
 	cacheRetention: CacheRetention;
 	providerTimeoutMs: number;
 	providerRetries: number;
@@ -359,11 +351,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		errors.push(
 			`[config] compaction_threshold ${compactionThreshold}: effective trigger is capped at ${maxThreshold} (context_window ${contextWindow} minus ${MIN_COMPACTION_RESERVE} reserve); use a value <= ${maxThreshold}`,
 		);
-	const compactionBackgroundTokens = raw.compaction_background_tokens ?? 0;
-	if (compactionBackgroundTokens >= compactionThreshold)
-		errors.push(
-			`[config] compaction_background_tokens ${compactionBackgroundTokens}: must be less than compaction_threshold (${compactionThreshold})`,
-		);
 	const tools = raw.tools ?? {};
 	const bot: BotConfig = {
 		name: trim(raw.name) || "bot",
@@ -383,8 +370,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		compactionThreshold,
 		compactionKeepRecent: raw.compaction_keep_recent ?? 20_000,
 		compactionModel: raw.compaction_model ? splitModelRef(raw.compaction_model) : null,
-		compactionStyle: raw.compaction_style ?? "default",
-		compactionBackgroundTokens,
 		cacheRetention: raw.cache_retention ?? "short",
 		providerTimeoutMs: raw.provider_timeout_ms ?? 300_000,
 		providerRetries: raw.provider_retries ?? 2,

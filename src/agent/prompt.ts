@@ -1,7 +1,7 @@
 // Cache-visible protocol: changes start a new context epoch.
 import { createHash } from "node:crypto";
 
-export const CACHE_SCHEMA_VERSION = 60; // Add chat-oriented compaction summary protocol.
+export const CACHE_SCHEMA_VERSION = 59; // Add in_rows to semantic tg_messages output schema.
 export const SYSTEM_NOTE_LABEL = "〔系统附注〕";
 
 interface EnabledTools {

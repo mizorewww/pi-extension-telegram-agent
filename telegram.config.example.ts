@@ -55,10 +55,6 @@ export default {
 	// provider/model that writes the summaries; defaults to the chat model. Needs Pi auth, and a
 	// context window larger than compaction_threshold.
 	// compaction_model: "openai/gpt-6.2-sol",
-	// Summary prompt style: "default" (Pi built-in) or "chat" (group-chat companion summary).
-	// compaction_style: "default",
-	// Start background compaction this many tokens below compaction_threshold (0 disables it).
-	// compaction_background_tokens: 0,
 	// Quiet time after a turn before unaddressed messages are judged again.
 	cooldown_ms: 2_000,
 	// Per-attempt provider timeout and extra retries (backoff 10s/20s/40s ...).

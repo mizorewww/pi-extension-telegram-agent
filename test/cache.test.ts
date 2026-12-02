@@ -15,7 +15,6 @@ import { telegramCodemode } from "../src/agent/extensions/codemode.ts";
 import { buildBotRuntimeTools, type BotRuntimeToolHost } from "../src/agent/runtime-tools.ts";
 import { serializeMessageEvents, type MessageRow } from "../src/agent/serialize.ts";
 import { buildSystemPrompt, sha256Short, CACHE_SCHEMA_VERSION, REPLY_RECOVERY_PROMPT } from "../src/agent/prompt.ts";
-import { buildChatCompactionContext } from "../src/agent/compaction.ts";
 import {
 	CODEMODE_TOOL_DEFS,
 	CRON_TOOL_DEF,
@@ -28,7 +27,7 @@ import {
 } from "../src/agent/tools.ts";
 process.env.TZ = "Asia/Singapore";
 const GOLDEN = {
-	schemaVersion: 60,
+	schemaVersion: 59,
 	systemZhTemplate: "50ffcdb70e57",
 	systemEnTemplate: "be09421b7655",
 	systemSandboxTemplate: "96efc7945c60",
@@ -43,7 +42,6 @@ const GOLDEN = {
 	fixedOfferedTools: "6debf298f680",
 	fixedCodemodeSection: "c00d71c8c0f1",
 	replyRecovery: "4fc7e277e338",
-	chatCompactionTemplate: "a09c44796e78",
 	eventSerialize: "a05c0584eb08",
 	boundedBatchSerialize: "0311b765bbce",
 };
@@ -110,28 +108,6 @@ test("prompt and native tool protocol hashes are stable", async () => {
 		fixedOfferedTools,
 		fixedCodemodeSection,
 		replyRecovery: sha256Short(REPLY_RECOVERY_PROMPT),
-		chatCompactionTemplate: sha256Short(
-			JSON.stringify(
-				buildChatCompactionContext(
-					[
-						{
-							role: "user",
-							content: [
-								{
-									type: "text",
-									text: "The conversation history before this point was compacted into the following summary:\n\n<summary>\nEarlier facts\n</summary>",
-								},
-							],
-							timestamp: 0,
-						},
-						{ role: "user", content: "[10:00:00] #10 Alice (@alice): hi", timestamp: 0 },
-					],
-					"Mochi",
-					"keep dates",
-					0,
-				),
-			),
-		),
 		eventSerialize: GOLDEN.eventSerialize,
 		boundedBatchSerialize: GOLDEN.boundedBatchSerialize,
 	};
