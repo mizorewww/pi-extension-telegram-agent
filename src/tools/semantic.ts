@@ -254,15 +254,27 @@ export async function embedTexts(
 		data?: { index?: unknown; embedding?: unknown }[];
 	} | null;
 	const dims = config.dimensions;
-	const vectors: (Float32Array | undefined)[] = new Array(texts.length);
-	for (const { index, embedding } of body?.data ?? []) {
-		if (typeof index !== "number" || index < 0 || index >= texts.length) continue;
-		if (!Array.isArray(embedding) || embedding.length < dims) continue;
-		vectors[index] = Float32Array.from((embedding as number[]).slice(0, dims));
+	if (!Array.isArray(body?.data) || body.data.length !== texts.length) throw new SemanticError("invalid_response");
+	const vectors: Float32Array[] = new Array(texts.length);
+	for (const item of body.data) {
+		const { index, embedding } = item ?? {};
+		if (
+			typeof index !== "number" ||
+			!Number.isInteger(index) ||
+			index < 0 ||
+			index >= texts.length ||
+			vectors[index] ||
+			!Array.isArray(embedding) ||
+			embedding.length < dims ||
+			!embedding.every(Number.isFinite)
+		)
+			throw new SemanticError("invalid_response");
+		const vector = Float32Array.from(embedding.slice(0, dims));
+		if (!vector.every(Number.isFinite)) throw new SemanticError("invalid_response");
+		vectors[index] = normalize(vector);
 	}
-	if (body?.data?.length !== texts.length || vectors.some((v) => v == null))
-		throw new SemanticError("invalid_response");
-	return vectors.map((v) => normalize(v!));
+	// Exactly N distinct integer indices in [0,N) cover every slot.
+	return vectors;
 }
 
 function normalize(v: Float32Array): Float32Array {

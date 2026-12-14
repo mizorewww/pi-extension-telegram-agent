@@ -67,12 +67,6 @@ export interface SearchOptions {
 	endpoint?: string; // local-test override
 }
 
-export interface FetchOptions {
-	timeoutMs?: number;
-	signal?: AbortSignal;
-	endpoint?: string; // local-test override
-}
-
 export interface FetchedPage {
 	title: string;
 	hostname: string;
@@ -239,7 +233,7 @@ function fetchFailureCategory(value: unknown): TinyFishFailureCategory {
 	}
 }
 
-export async function tinyFishFetch(apiKey: string, inputUrl: string, opts: FetchOptions = {}): Promise<FetchedPage> {
+export async function tinyFishFetch(apiKey: string, inputUrl: string, opts: SearchOptions = {}): Promise<FetchedPage> {
 	const target = validatePublicHttpUrl(inputUrl);
 	const decoded = await requestJson(
 		"fetch",

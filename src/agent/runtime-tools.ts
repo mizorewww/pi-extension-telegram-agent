@@ -42,6 +42,7 @@ import {
 	sendToolWithFiles,
 	TOOL_DEFS,
 	taskToolDefinition,
+	type MessagesParams,
 	type SendParams,
 } from "./tools.ts";
 
@@ -184,31 +185,23 @@ export async function buildBotRuntimeTools(
 	if (host.bot.tools.codemode) {
 		const semantic = host.semantic;
 		tools.push(
-			semantic
-				? defineTool({
-						...messagesToolWithSemantic(),
-						callers: ["model", "tools"],
-						replay: "safe",
-						execute: async (args, _api, context) =>
-							structured(
-								(args.semantic === undefined
-									? queryMessages(host.db, host.config.groupChatId, args)
-									: await semanticMessages(
-											host.db,
-											host.config.groupChatId,
-											semantic,
-											{ ...args, semantic: args.semantic },
-											context.abortSignal,
-										)) as unknown as JsonValue,
-							),
-					})
-				: defineTool({
-						...CODEMODE_TOOL_DEFS[0],
-						callers: ["model", "tools"],
-						replay: "safe",
-						execute: async (args) =>
-							structured(queryMessages(host.db, host.config.groupChatId, args) as unknown as JsonValue),
-					}),
+			defineTool({
+				...(semantic ? messagesToolWithSemantic() : CODEMODE_TOOL_DEFS[0]),
+				callers: ["model", "tools"],
+				replay: "safe",
+				execute: async (args: MessagesParams, _api, context) =>
+					structured(
+						semantic && args.semantic !== undefined
+							? await semanticMessages(
+									host.db,
+									host.config.groupChatId,
+									semantic,
+									{ ...args, semantic: args.semantic },
+									context.abortSignal,
+								)
+							: queryMessages(host.db, host.config.groupChatId, args),
+					),
+			}),
 		);
 	}
 	if (host.box)

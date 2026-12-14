@@ -13,33 +13,11 @@ import type { MessagesParams } from "../agent/tools.ts";
 import type { SemanticIndex } from "./semantic.ts";
 export type MessageQuery = MessagesParams;
 
-export interface MessageDto {
-	id: number;
-	date: string;
-	ts: number;
-	edited: boolean;
-	sender: { id: number | null; name: string | null; username: string | null; alias: string | null; is_bot: boolean };
-	text: string | null;
-	reply_to: number | null;
-	quote: string | null;
-	forwarded: boolean;
-	media: { kind: string; description: string | null; file_name: string | null; file_size: number | null } | null;
-}
-
-export interface MessageQueryResult {
-	rows: MessageDto[];
-	next_before_id: number | null;
-	next_after_id: number | null;
-	matches?: SemanticMatchDto[];
-}
-
-export interface SemanticMatchDto {
-	first_id: number;
-	last_id: number;
-	score: number;
-	/** False when the window did not fit in `limit`; fetch it with after_id/before_id. */
-	in_rows: boolean;
-}
+import type { Static } from "@earendil-works/pi-schema";
+import type { messagesToolWithSemantic } from "../agent/tools.ts";
+export type MessageQueryResult = Static<ReturnType<typeof messagesToolWithSemantic>["structuredOutputSchema"]>;
+type MessageDto = MessageQueryResult["rows"][number];
+type SemanticMatchDto = NonNullable<MessageQueryResult["matches"]>[number];
 
 /** Ranked windows reported per semantic call, whether or not their rows fit. */
 const SEMANTIC_MATCHES = 10;
