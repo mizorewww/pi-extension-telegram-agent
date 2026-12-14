@@ -53,12 +53,14 @@ Pi Durable 负责会话、持久化、队列、压缩、工具执行和任务恢
 | 命令 | 作用 |
 |---|---|
 | `/help`、`/status` | 查看用法、当前状态与 Pi 累计用量 |
-| `/model` | 选择已认证的模型并立即切换 |
+| `/model` | 管理员打开模型菜单，后台同步 Pi 目录和认证，选择后保存 |
 | `/new`、`/compact` | 开启新会话、压缩当前上下文 |
 | `/task` | 查看和取消后台任务、脚本与定时任务（`/task cancel tN\|jN\|cN`） |
 | `/box reset` | 清空工作区 |
 
-服务器上的操作入口：
+`/model` 先显示当前目录。并发打开的菜单共用一次刷新，最长等待 15 秒。同步失败时继续使用原目录，可以重发命令。设置 `PI_OFFLINE` 时只更新本地数据。刷新本身不会切换模型。选择当前模型会固定这个选择，选择其他模型会开启新上下文。请等当前回复、压缩、后台任务和等待补充的任务结束后再切换。
+
+服务器上的操作入口
 
 ```bash
 sudo telegram-agent status
@@ -79,7 +81,7 @@ Environment=NO_PROXY=localhost,127.0.0.1
 
 保存后 `sudo telegram-agent restart`。这份 drop-in 在升级重装后仍然保留。
 
-再次执行安装命令即可升级。已有配置会进入向导供你审阅；自动化部署可使用 `sudo bash /tmp/pi-telegram-agent-install.sh v1.2.0 --non-interactive`，由预检验证现有配置。
+再次执行安装命令即可升级。已有配置会进入向导供你审阅；自动化部署可使用 `sudo bash /tmp/pi-telegram-agent-install.sh v1.3.0 --non-interactive`，由预检验证现有配置。
 
 | 内容 | 位置与所有者 |
 |---|---|
@@ -88,6 +90,8 @@ Environment=NO_PROXY=localhost,127.0.0.1
 | 数据库、媒体、日志与 Pi 认证 | `/var/lib/pi-telegram-agent`（或 `TG_STATE_DIR`），由服务用户管理 |
 | daemon | `pi-telegram-agent` 用户、系统级 `telegram-agent.service` |
 | 工作区容器 | 独立 `tgbox` 用户的 rootless Docker（默认禁用宿主机回环映射） |
+
+每个新发布版本首次启动时开启新上下文，保留工作区、归档、已接收的待回应消息和处理游标。同版重启由 Pi 恢复。升级到 v1.3.0 前请等任务完成或取消，再备份。Pi 会升级会话库格式，旧版无法读取新库，回滚需要同时恢复升级前的程序、数据库和工作区镜像。
 
 备份时先运行 `sudo telegram-agent stop`，保存 `/etc/pi-telegram-agent` 与 `/var/lib/pi-telegram-agent`，再运行 `sudo telegram-agent start`。完整发布记录见 [CHANGELOG](CHANGELOG.md)。
 
