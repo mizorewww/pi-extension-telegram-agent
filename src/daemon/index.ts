@@ -148,14 +148,7 @@ retentionTimer.unref();
 
 const router = new MessageRouter(db, identity, runtime);
 
-const telegramControl = new TelegramControlCommandService(
-	db,
-	bot,
-	config.configDir,
-	runtime,
-	config.telegramAdmins,
-	runtime,
-);
+const telegramControl = new TelegramControlCommandService(db, bot, config.configDir, runtime, config.telegramAdmins);
 const telegramControlCoordinator = new TelegramControlCoordinator(db, telegramControl, api);
 void publishTelegramControlMenu(api);
 

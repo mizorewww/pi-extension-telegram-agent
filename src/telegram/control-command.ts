@@ -41,6 +41,8 @@ export {
 };
 
 export interface TelegramControlRuntime {
+	readonly catalog: Pick<ModelRuntime, "getAvailableSnapshot">;
+	refreshModels(signal: AbortSignal): Promise<void>;
 	controlSnapshot(): Promise<RuntimeControlSnapshot>;
 	compactForControl(): Promise<ManualCompactResult>;
 	resetBoxForControl(): Promise<{ ok: true } | { ok: false; code: "unavailable" | "failed" }>;
@@ -74,18 +76,14 @@ export class TelegramControlCommandService {
 		private readonly db: Database,
 		private readonly bot: BotConfig,
 		private readonly rootDir: string,
-		private readonly runtime: TelegramControlRuntime,
+		readonly runtime: TelegramControlRuntime,
 		private readonly admins: readonly TelegramAdmin[],
-		readonly directory?: {
-			catalog: Pick<ModelRuntime, "getAvailableSnapshot">;
-			refreshModels(signal: AbortSignal): Promise<void>;
-		},
 	) {}
 
 	async handle(command: ParsedTelegramControlCommand): Promise<TelegramControlResult> {
 		const callback = Boolean(command.callbackQueryId);
 		const base = { chatId: command.chatId, replyToMessageId: command.messageId };
-		if (!callback && !this.claim(command)) return { ...base, text: null };
+		if (!callback && !this.consumeReply(command.chatId, command.messageId)) return { ...base, text: null };
 		if (command.edited || !isHuman(command.sender)) return { ...base, text: null };
 		const authorized = !(callback || isMutation(command.action)) || this.admins.includes(command.sender.id!);
 		const startedAt = Date.now();
@@ -119,18 +117,12 @@ export class TelegramControlCommandService {
 		};
 	}
 
-	/** Persist and expose a sent control reply so it remains outside every future provider epoch. */
-	consumeReply(chatId: number, messageId: number): void {
-		this.db
-			.prepare("INSERT OR IGNORE INTO telegram_control_messages (chat_id, message_id) VALUES (?, ?)")
-			.run(chatId, messageId);
-	}
-
-	private claim(command: ParsedTelegramControlCommand): boolean {
+	/** Mark commands and their replies once, across every future session. */
+	consumeReply(chatId: number, messageId: number) {
 		return (
 			this.db
 				.prepare("INSERT OR IGNORE INTO telegram_control_messages (chat_id, message_id) VALUES (?, ?)")
-				.run(command.chatId, command.messageId).changes > 0
+				.run(chatId, messageId).changes > 0
 		);
 	}
 
@@ -184,9 +176,7 @@ export class TelegramControlCommandService {
 	}
 
 	private async model(data?: string): Promise<ControlExecutionResult> {
-		const bot = this.bot;
-		if (!this.directory) return { text: "模型目录暂不可用。", outcome: "unavailable" };
-		const models = this.directory.catalog.getAvailableSnapshot();
+		const models = this.runtime.catalog.getAvailableSnapshot();
 		const selection = data ? /^model:s:([a-f0-9]{24})$/.exec(data) : null;
 		if (selection) {
 			const model = models.find((candidate) => modelMenuKey(candidate.provider, candidate.id) === selection[1]);
@@ -213,7 +203,7 @@ export class TelegramControlCommandService {
 				outcome: "ok",
 			};
 		}
-		const view = renderModelMenu(bot, models, data);
+		const view = renderModelMenu(this.bot, models, data);
 		if (view && !data) view.text += "\n正在同步 Pi 模型和认证…";
 		return view
 			? { ...view, outcome: "ok" }
@@ -221,7 +211,7 @@ export class TelegramControlCommandService {
 	}
 
 	menu(page?: string) {
-		const models = this.directory!.catalog.getAvailableSnapshot();
+		const models = this.runtime.catalog.getAvailableSnapshot();
 		return renderModelMenu(this.bot, models, page) ?? renderModelMenu(this.bot, models)!;
 	}
 }
@@ -244,7 +234,7 @@ export class TelegramControlCoordinator {
 
 	async drain() {
 		this.shutdown.abort();
-		await Promise.allSettled(Array.from(this.menus.values(), (menu) => menu.done));
+		await Promise.allSettled([this.refresh, ...Array.from(this.menus.values(), (menu) => menu.done)]);
 	}
 
 	private async edit(chatId: number, id: number, view: { text: string; replyMarkup?: InlineKeyboardMarkup }) {
@@ -256,7 +246,7 @@ export class TelegramControlCoordinator {
 		if (!this.refresh) {
 			const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000)]);
 			this.refresh = awaitWithContext(
-				this.commands.directory!.refreshModels(signal),
+				this.commands.runtime.refreshModels(signal),
 				withAbortSignal(signal, BACKGROUND_CONTEXT),
 			)
 				.then(

@@ -92,6 +92,10 @@ test("mutating control commands require a human admin and never reach the provid
 	let resets = 0;
 	const cancelled: string[] = [];
 	const runtime = {
+		catalog: { getAvailableSnapshot: () => [] },
+		refreshModels: async () => {
+			throw new Error("unexpected refresh");
+		},
 		controlSnapshot: async () => {
 			throw new Error("unused");
 		},
@@ -225,10 +229,10 @@ test("mutating control commands require a human admin and never reach the provid
 				root,
 				{
 					...runtime,
+					...directory,
 					changeModelForControl: async () => ({ ok: true, epoch: 1, reasoningEffort: "off" }),
 				},
 				[42],
-				directory,
 			),
 			{
 				sendMessage: async (_chat: number, text: string) => raw(++sent, text),
