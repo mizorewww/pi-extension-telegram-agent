@@ -3,14 +3,13 @@ import { BACKGROUND_CONTEXT as context } from "@earendil-works/chord/context";
 import { AssistantEntry, Harness, MemoryStorage, createRegistry } from "@earendil-works/pi-durable";
 import { contentText } from "@earendil-works/pi-ai";
 import { loadConfig } from "../src/config.ts";
-import { createInstalledPiModelRuntime, createSharedModelRuntime } from "../src/agent/model-runtime.ts";
+import { createInstalledPiModelRuntime, preflightBotModels } from "../src/agent/model-runtime.ts";
 import { guardModels } from "../src/agent/provider-guard.ts";
 const config = loadConfig();
 const { bot } = config;
-const models = guardModels(
-	await createSharedModelRuntime([bot], () => createInstalledPiModelRuntime({ cwd: config.configDir })),
-	() => ({ timeoutMs: bot.providerTimeoutMs }),
-);
+const modelRuntime = await createInstalledPiModelRuntime({ cwd: config.configDir });
+preflightBotModels(config, modelRuntime);
+const models = guardModels(modelRuntime, () => ({ timeoutMs: bot.providerTimeoutMs }));
 const harness = await Harness.open(new MemoryStorage(), { models, registry: createRegistry() }, context);
 try {
 	const conversation = await harness.root(context, {

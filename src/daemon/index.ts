@@ -1,221 +1,80 @@
-// Daemon entry: long-running core. Owns SQLite, the poller and the bot runtime.
-// The release installer runs this entry under the dedicated system service.
-
 import { join } from "node:path";
-import { setImmediate } from "node:timers/promises";
-import {
-	createInstalledPiModelRuntime,
-	createSharedModelRuntime,
-	piAuthSource,
-	preflightBotModels,
-} from "../agent/model-runtime.ts";
+import { createInstalledPiModelRuntime, preflightBotModels } from "../agent/model-runtime.ts";
 import { MessageRouter } from "../agent/router.ts";
 import { BotRuntime } from "../agent/runtime.ts";
 import { loadConfig } from "../config.ts";
 import { getDaemonState, groupMessage, openDb, setDaemonState } from "../db/db.ts";
 import { applyRetention } from "../db/retention.ts";
-import { pruneMediaCache } from "../media/lifecycle.ts";
-import { inspectVideoTranscoder } from "../media/video-frames.ts";
-import { createPiVisionExecutor } from "../media/vision.ts";
-import { VisionScheduler } from "../media/vision-scheduler.ts";
 import { errorCategory, log, useDaemonLog } from "../observability/log.ts";
-import { BOX_RESET_CHECK_MS, runWeeklyBoxReset } from "../sandbox/schedule.ts";
-import { resolveEmbeddingEndpoint, SemanticIndex } from "../tools/semantic.ts";
 import { BotApi } from "../telegram/api.ts";
-import {
-	parseTelegramControlCallback,
-	parseTelegramControlCommand,
-	publishTelegramControlMenu,
-	TelegramControlCommandService,
-	TelegramControlCoordinator,
-} from "../telegram/control-command.ts";
+import * as ctrl from "../telegram/control-command.ts";
 import { type PendingDispatch, Poller } from "../telegram/poller.ts";
 
-// systemd is the only supervisor and keeps a single copy of this process.
-const config = loadConfig();
-if (process.env.TG_STATE_DIR) useDaemonLog(join(config.dataDir, "daemon.log"));
-process.env.TZ = config.timezone;
-const videoTranscoder = inspectVideoTranscoder();
-// Frame sampling feeds video descriptions.
-const mediaNeedsFrames = config.media.mode !== "off";
-if (mediaNeedsFrames && !videoTranscoder) {
-	log.warn("media_transcoder", "tools_unavailable", {
-		category: "video_transcoder_unavailable",
-		impact: "video_frame_sampling_disabled",
-		action: "install_ffmpeg_and_restart",
-		blocking: false,
-	});
-}
-const { bot } = config;
-const chatModel = { provider: bot.provider, model: bot.model, thinkingLevel: bot.reasoningEffort, purpose: "bot" };
-const compactionModel = bot.compactionModel ? { ...bot.compactionModel, purpose: "compaction" } : null;
-const extraProviders = [
-	...(bot.decider ? [bot.decider.provider] : []),
-	...(config.semantic ? [config.semantic.provider] : []),
-];
-const sharedModelRuntime = await createSharedModelRuntime(
-	[chatModel, ...(compactionModel ? [compactionModel] : [])],
-	() => createInstalledPiModelRuntime({ cwd: config.configDir }),
-	extraProviders,
-);
-const { decider } = preflightBotModels(config, sharedModelRuntime);
-const sharedVisionExecutor = config.media.mode === "hybrid" ? createPiVisionExecutor(sharedModelRuntime, bot) : null;
-const visionScheduler = sharedVisionExecutor ? new VisionScheduler(config.media.concurrency) : null;
-log.info("daemon", "bot_configured", {
-	provider: bot.provider,
-	model: bot.model,
-	reasoning: bot.reasoningEffort,
-	auth: piAuthSource(sharedModelRuntime, bot.provider),
-	decider: bot.decider ? `${bot.decider.provider}/${bot.decider.model}` : null,
-	compaction: compactionModel ? `${compactionModel.provider}/${compactionModel.model}` : null,
-	semantic: config.semantic ? `${config.semantic.provider}/${config.semantic.model}` : null,
-	timezone: config.timezone,
-});
-// The bot's identity recognizes its own messages and mentions; it also owns the archive's file_ids.
-const api = new BotApi(bot.token);
-const me = await api.getMe();
-const db = openDb(config.dbPath);
-const storedChatId = getDaemonState(db, "group_chat_id");
-if (storedChatId == null) {
-	const otherChat = db.prepare("SELECT chat_id FROM messages WHERE chat_id != ? LIMIT 1").get(config.groupChatId) as
-		| { chat_id: number }
-		| undefined;
-	if (otherChat)
-		throw new Error(
-			`state directory already holds another group archive (${otherChat.chat_id}); use a dedicated TG_STATE_DIR`,
-		);
-	setDaemonState(db, "group_chat_id", String(config.groupChatId));
-} else if (storedChatId !== String(config.groupChatId)) {
-	throw new Error(
-		`state directory is bound to group ${storedChatId}, not ${config.groupChatId}; use a dedicated TG_STATE_DIR`,
-	);
-}
-if (getDaemonState(db, "bot_user_id") !== String(me.id)) {
-	// Another token: the previous bot's file_ids and update offset mean nothing to this one.
-	db.exec("DELETE FROM media_file_ids; DELETE FROM daemon_state WHERE key = 'update_offset';");
-	setDaemonState(db, "bot_user_id", String(me.id));
-}
-setDaemonState(db, "bot_username", me.username);
-const identity = { userId: me.id, username: me.username, name: bot.name };
-log.info("daemon", "bot_identity_ready", { telegram_user_id: me.id, username: me.username });
-const mediaDir = join(config.dataDir, "media");
-const semantic: SemanticIndex | null = config.semantic
-	? new SemanticIndex(db, config.groupChatId, config.semantic, () =>
-			resolveEmbeddingEndpoint(runtime.catalog, config.semantic!.provider),
-		)
-	: null;
-const runtime = new BotRuntime(db, bot, config, sharedModelRuntime, {
-	api,
-	decider,
-	...(sharedVisionExecutor ? { visionExecutor: sharedVisionExecutor } : {}),
-	...(visionScheduler ? { visionScheduler } : {}),
-	...(semantic ? { semantic } : {}),
-	videoTranscoder,
-});
-await runtime.init();
-semantic?.start();
-
-let maintenanceRunning: Promise<void> | null = null;
-async function runRetentionMaintenance(): Promise<void> {
-	const now = Date.now();
-	let cursor = 0;
-	const totals = { rawUpdates: 0, mediaFailed: 0 };
-	while (!stopping) {
-		const batch = applyRetention(db, config.retention, now);
-		const media = pruneMediaCache(db, mediaDir, now, cursor);
-		cursor = media.cursor;
-		totals.mediaFailed += media.failed;
-		totals.rawUpdates += batch.rawUpdates;
-		if (!batch.rawUpdates && !media.scanned) break;
-		await setImmediate(); // Drain old backlog in bounded transactions without blocking live messages.
+async function main(): Promise<void> {
+	const config = loadConfig();
+	if (process.env.TG_STATE_DIR) useDaemonLog(join(config.dataDir, "daemon.log"));
+	process.env.TZ = config.timezone;
+	const { bot, groupChatId: chat } = config;
+	const models = await createInstalledPiModelRuntime({ cwd: config.configDir });
+	const { decider } = preflightBotModels(config, models);
+	const api = new BotApi(bot.token);
+	const me = await api.getMe();
+	const db = openDb(config.dbPath);
+	const bound = getDaemonState(db, "group_chat_id");
+	if (bound ? bound !== String(chat) : db.prepare("SELECT 1 FROM messages WHERE chat_id!=? LIMIT 1").get(chat))
+		throw new Error(`state dir bound to another group (${bound ?? "archive"})`);
+	setDaemonState(db, "group_chat_id", String(chat));
+	if (getDaemonState(db, "bot_user_id") !== String(me.id)) {
+		db.exec("DELETE FROM media_file_ids; DELETE FROM daemon_state WHERE key = 'update_offset';");
+		setDaemonState(db, "bot_user_id", String(me.id));
 	}
-	if (totals.rawUpdates || totals.mediaFailed) log.info("daemon", "retention_pruned", totals);
-	db.exec("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
-}
-const maintenance = () => {
-	maintenanceRunning ??= runRetentionMaintenance()
-		.catch(() => log.warn("daemon", "retention_failed", { category: "local_failure" }))
-		.finally(() => {
-			maintenanceRunning = null;
+	setDaemonState(db, "bot_username", me.username);
+	const pruned = applyRetention(db, config.retention);
+	if (pruned.rawUpdates > 0) log.info("daemon", "retention_applied", { raw_updates: pruned.rawUpdates });
+	const runtime = new BotRuntime(db, bot, config, models, { api, decider });
+	await runtime.init();
+	const router = new MessageRouter(db, { userId: me.id, username: me.username, name: bot.name }, runtime);
+	const control = new ctrl.TelegramControlCommandService(db, bot, config.configDir, runtime, config.telegramAdmins);
+	const coordinator = new ctrl.TelegramControlCoordinator(db, control, api);
+	void ctrl.publishTelegramControlMenu(api);
+	const onMsg = async (r: PendingDispatch, update: unknown) => {
+		const row = r.chatId != null && r.messageId != null ? groupMessage(db, r.chatId, r.messageId) : null;
+		if (!row) return;
+		const cmd = ctrl.parseTelegramControlCommand(update, me.username);
+		await (cmd ? coordinator.dispatch(cmd) : router.route(r, row));
+	};
+	const onCb = async (update: unknown) => {
+		const cmd = ctrl.parseTelegramControlCallback(update, chat);
+		if (cmd) await coordinator.dispatch(cmd);
+	};
+	const poller = new Poller(db, api, chat, onMsg, onCb);
+	let stopping = false;
+	let pollerRun: Promise<void> = Promise.resolve();
+	async function shutdown(signal: string, exitCode = 0) {
+		if (stopping) return;
+		stopping = true;
+		log.info("daemon", "shutdown_started", { signal });
+		const hard = setTimeout(() => process.exit(1), 35_000).unref();
+		poller.stop();
+		await Promise.allSettled([pollerRun]);
+		await coordinator.drain();
+		await runtime.stop().catch((e: unknown) => {
+			log.warn("daemon", "runtime_stop_failed", { category: errorCategory(e) });
 		});
-};
-const retentionTimer = setInterval(maintenance, 24 * 60 * 60 * 1000);
-retentionTimer.unref();
-
-const router = new MessageRouter(db, identity, runtime);
-
-const telegramControl = new TelegramControlCommandService(db, bot, config.configDir, runtime, config.telegramAdmins);
-const telegramControlCoordinator = new TelegramControlCoordinator(db, telegramControl, api);
-void publishTelegramControlMenu(api);
-
-const box = runtime.workBox
-	? { busy: () => runtime.isBusyForMaintenance(), resetBox: (reason: "weekly") => runtime.resetBox(reason) }
-	: null;
-let boxResetRunning: Promise<void> | null = null;
-const runBoxReset = () => {
-	boxResetRunning ??= (box ? runWeeklyBoxReset(db, box) : Promise.resolve())
-		.catch(() => log.warn("sandbox", "weekly_reset_failed", { category: "local_failure" }))
-		.finally(() => {
-			boxResetRunning = null;
-		});
-};
-const boxResetTimer = setInterval(runBoxReset, BOX_RESET_CHECK_MS);
-boxResetTimer.unref();
-
-// Routing and control both run inside the poller's durable handoff: the pending dispatch is
-// only deleted after this handler returns, so a crash before claim/handle replays the update.
-const onMessage = async (result: PendingDispatch, update: unknown) => {
-	log.info("telegram_ingest", "update_committed", {
-		kind: result.kind,
-		chat_id: result.chatId,
-		message_id: result.messageId,
-	});
-	if (result.chatId == null || result.messageId == null) return;
-	const row = groupMessage(db, result.chatId, result.messageId);
-	if (!row) return;
-	const command = parseTelegramControlCommand(update, me.username);
-	if (command) await telegramControlCoordinator.dispatch(command);
-	else await router.route(result, row);
-};
-const onCallback = async (update: unknown) => {
-	const command = parseTelegramControlCallback(update, config.groupChatId);
-	if (command) await telegramControlCoordinator.dispatch(command);
-};
-const poller = new Poller(db, api, config.groupChatId, onMessage, onCallback);
-
-let stopping = false;
-async function shutdown(signal: string, exitCode = 0) {
-	if (stopping) return;
-	stopping = true;
-	log.info("daemon", "shutdown_started", { signal });
-	// hard bound: a wedged provider request / SDK dispose must never leave the daemon
-	// unkillable — SIGTERM always wins within STOP_HARD_TIMEOUT
-	const hardTimer = setTimeout(() => {
-		log.error("daemon", "shutdown_timeout", { timeout_ms: 35_000 });
-		process.exit(1);
-	}, 35_000);
-	hardTimer.unref?.();
-	poller.stop();
-	clearInterval(retentionTimer);
-	clearInterval(boxResetTimer);
-	await Promise.allSettled([pollerRun]);
-	await telegramControlCoordinator.drain();
-	await Promise.allSettled([maintenanceRunning, boxResetRunning, semantic?.stop()]);
-	await runtime
-		.stop()
-		.catch((error: unknown) => log.warn("daemon", "runtime_stop_failed", { category: errorCategory(error) }));
-	await runtime.catalog.settleCredentialWrites().catch(() => {});
-	db.close();
-	clearTimeout(hardTimer);
-	process.exit(exitCode);
+		await runtime.catalog.settleCredentialWrites().catch(() => {});
+		db.close();
+		clearTimeout(hard);
+		process.exit(exitCode);
+	}
+	for (const s of ["SIGTERM", "SIGINT"] as const) process.on(s, () => void shutdown(s));
+	log.info("daemon", "ready", { pid: process.pid, group_peer_id: config.groupPeerId });
+	pollerRun = poller.run();
+	await pollerRun.catch(() => shutdown("poller_fatal", 1));
 }
-process.on("SIGTERM", () => void shutdown("SIGTERM"));
-process.on("SIGINT", () => void shutdown("SIGINT"));
 
-maintenance();
-runBoxReset();
-
-log.info("daemon", "ready", { pid: process.pid, group_peer_id: config.groupPeerId });
-// A fatal poller error (revoked token) must still run the graceful shutdown so in-flight turns settle.
-const pollerRun = poller.run();
-await pollerRun.catch(() => shutdown("poller_fatal", 1));
+try {
+	await main();
+} catch {
+	log.error("daemon", "startup_failed", { pid: process.pid });
+	process.exit(1);
+}

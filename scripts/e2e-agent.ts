@@ -4,9 +4,8 @@ import { spawnSync } from "node:child_process";
 import { loadConfig } from "../src/config.ts";
 import { groupMessage, openDb } from "../src/db/db.ts";
 import { BotApi } from "../src/telegram/api.ts";
-import { inspectVideoTranscoder } from "../src/media/video-frames.ts";
 import { BotRuntime } from "../src/agent/runtime.ts";
-import { createInstalledPiModelRuntime, createSharedModelRuntime } from "../src/agent/model-runtime.ts";
+import { createInstalledPiModelRuntime, preflightBotModels } from "../src/agent/model-runtime.ts";
 
 const config = loadConfig();
 const { values } = parseArgs({ options: { message: { type: "string" } } });
@@ -30,17 +29,9 @@ try {
 			.get(config.groupChatId, messageId)
 	)
 		throw new Error("select an existing non-control human message from this group");
-	runtime = new BotRuntime(
-		db,
-		bot,
-		config,
-		await createSharedModelRuntime([bot], () => createInstalledPiModelRuntime({ cwd: config.configDir })),
-		{
-			api,
-			decider: null,
-			videoTranscoder: inspectVideoTranscoder(),
-		},
-	);
+	const modelRuntime = await createInstalledPiModelRuntime({ cwd: config.configDir });
+	preflightBotModels(config, modelRuntime);
+	runtime = new BotRuntime(db, bot, config, modelRuntime, { api, decider: null });
 	await runtime.init();
 	const sentAfter = "SELECT 1 FROM messages WHERE chat_id = ? AND sender_id = ? AND message_id > ?";
 	const latest = db

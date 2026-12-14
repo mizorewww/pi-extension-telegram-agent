@@ -14,7 +14,6 @@ import {
 	configDirectory,
 	configSchema,
 	DEFAULT_BOX_IMAGE,
-	DEFAULT_SEMANTIC_DIMENSIONS,
 	loadConfig,
 	loadConfigSource,
 	MIN_COMPACTION_RESERVE,
@@ -50,10 +49,8 @@ const labels = {
 	search: "启用 TinyFish 搜索",
 	codemode: "启用 Pi Code Mode",
 	sandbox: "启用沙箱文件/终端工具",
-	tasks: "启用 Pi 后台任务",
 	sticker_sets: "贴纸集名称（逗号分隔，- 清空）",
-	max_per_turn: "每轮最多描述的媒体数",
-	concurrency: "媒体处理并发数",
+	max_per_turn: "每轮最多附带的图片数",
 	name: "沙箱容器名称",
 	image: "沙箱镜像",
 	docker_host: "rootless Docker 地址",
@@ -61,8 +58,6 @@ const labels = {
 	cpus: "沙箱 CPU 核数",
 	pids: "沙箱进程上限",
 	network: "允许沙箱联网",
-	max_running: "后台任务最大并发",
-	timeout_minutes: "后台任务超时（分钟）",
 };
 let stage = 0,
 	category = "invalid_arguments",
@@ -171,7 +166,6 @@ async function main() {
 	category = "invalid_configuration";
 	mkdirSync(directory, { recursive: true, mode: 0o700 });
 	const config = existsSync(configPath) ? loadConfigSource(configPath) : {};
-	delete config.message_event_retention_days;
 	const env = parseEnvFile(join(directory, ".env")),
 		needed = {};
 	const secret = async (key, label) => {
@@ -368,37 +362,14 @@ async function main() {
 		files.set(absolute(config.persona_path), text);
 	}
 	config.tools ??= {};
-	delete config.tools.semantic;
 	await fields(config.tools, properties.tools.properties, {
 		send: true,
 		search: false,
 		codemode: false,
 		sandbox: false,
-		tasks: false,
 	});
-	if (config.tools.tasks) config.tools.sandbox = true;
 	await fields(config, properties, { sticker_sets: [] });
 	if (config.tools.search) await secret("tiny_fish_api_key", "TinyFish API key");
-	if (await yes("启用群历史语义搜索（OpenAI 兼容 /embeddings 模型，需要 Code Mode）？", Boolean(config.semantic))) {
-		config.tools.codemode = true;
-		const semantic = config.semantic ?? {
-			model: "openrouter/qwen/qwen3-embedding-8b",
-			dimensions: DEFAULT_SEMANTIC_DIMENSIONS,
-		};
-		semantic.model = await ask(
-			"Embedding 模型（provider/model）",
-			semantic.model,
-			properties.semantic.properties.model,
-		);
-		const providerId = semantic.model.slice(0, semantic.model.indexOf("/"));
-		await authenticate(providerId, runtime.getProvider(providerId));
-		semantic.dimensions = await ask(
-			"向量维度",
-			semantic.dimensions ?? DEFAULT_SEMANTIC_DIMENSIONS,
-			properties.semantic.properties.dimensions,
-		);
-		config.semantic = semantic;
-	} else delete config.semantic;
 	print("没被点名的消息：配置 Pi classifier 判断模型时由它决定是否接话，否则每条人类消息都接。");
 	if (await yes("使用 Pi classifier 接话判断模型？", Boolean(config.decider))) {
 		const decider = config.decider ?? { model: DEFAULT_DECIDER_MODEL };
@@ -413,15 +384,15 @@ async function main() {
 		config.decider = decider;
 	} else delete config.decider;
 
-	step(4, "图片和视频");
+	step(4, "图片和媒体");
 	config.media ??= {};
 	config.media.mode = await choose("媒体模式", ["off", "hybrid"], config.media.mode ?? "off");
 	if (config.media.mode === "hybrid") {
-		print("hybrid 模式由聊天模型为每个新媒体写一次文字描述，聊天模型需要支持图片输入。");
-		await advanced("媒体参数", config.media, properties.media.properties, { max_per_turn: 2, concurrency: 2 });
+		print("hybrid 模式直接将图片及回复中的图片传给聊天模型（需支持图片输入），配合沙箱可下载媒体文件。");
+		await advanced("媒体参数", config.media, properties.media.properties, { max_per_turn: 2 });
 	} else config.media = { mode: "off" };
 
-	step(5, "工作沙箱和后台任务");
+	step(5, "工作沙箱");
 	if (config.tools.sandbox) {
 		config.sandbox ??= {};
 		await advanced("沙箱参数", config.sandbox, properties.sandbox.properties, {
@@ -434,32 +405,6 @@ async function main() {
 			network: true,
 		});
 	} else delete config.sandbox;
-	if (config.tools.tasks) {
-		config.tasks ??= { workflows: {} };
-		const names = await ask("工作流名称（逗号分隔）", Object.keys(config.tasks.workflows), {
-			type: "array",
-			minItems: 1,
-			uniqueItems: true,
-			items: { type: "string", pattern: "^[a-z][a-z0-9_-]{0,31}$" },
-		});
-		const workflows = {};
-		for (const name of names) {
-			const create = await yes("为 " + name + " 输入 AGENTS.md 指令？", !config.tasks.workflows[name]);
-			workflows[name] = create
-				? "tasks/" + name
-				: await ask(name + " 工作流目录（包含 AGENTS.md）", config.tasks.workflows[name] ?? "", {
-						type: "string",
-						minLength: 1,
-					});
-			if (create)
-				files.set(
-					join(absolute(workflows[name]), "AGENTS.md"),
-					((await ask("任务指令（用 \\n 换行）", "", { type: "string", minLength: 1 })) + "\n").replaceAll("\\n", "\n"),
-				);
-		}
-		config.tasks.workflows = workflows;
-		await advanced("任务参数", config.tasks, properties.tasks.properties, { max_running: 2, timeout_minutes: 45 });
-	} else delete config.tasks;
 
 	step(6, "高级参数");
 	print(
@@ -501,13 +446,6 @@ async function main() {
 			const path = join(validation, "persona.md");
 			atomic(path, files.get(absolute(candidate.persona_path)));
 			candidate.persona_path = path;
-		}
-		for (const [name, path] of Object.entries(candidate.tasks?.workflows ?? {})) {
-			const content = files.get(join(absolute(path), "AGENTS.md"));
-			if (content !== undefined) {
-				candidate.tasks.workflows[name] = join(validation, name);
-				atomic(join(validation, name, "AGENTS.md"), content);
-			}
 		}
 		const path = join(validation, "telegram.config.ts");
 		atomic(path, "export default " + render(candidate) + ";\n");

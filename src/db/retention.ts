@@ -1,27 +1,15 @@
-import type { RetentionConfig } from "../config.ts";
 import type { Database } from "./db.ts";
 
-const DAY_MS = 86_400_000;
-const BATCH_SIZE = 1024;
-
-export type RetentionResult = {
-	rawUpdates: number;
-};
+const DAY_SECONDS = 86_400;
+const PRUNE_RAW_UPDATES =
+	"DELETE FROM raw_updates WHERE received_at < ? AND NOT EXISTS (SELECT 1 FROM pending_telegram_dispatch p WHERE p.update_id = raw_updates.update_id)";
 
 export function applyRetention(
 	db: Database,
-	config: Pick<RetentionConfig, "rawUpdateDays">,
+	{ rawUpdateDays }: { rawUpdateDays: number },
 	now = Date.now(),
-): RetentionResult {
-	const rawCutoffSec = Math.floor((now - config.rawUpdateDays * DAY_MS) / 1000);
-	const rawUpdates = db
-		.prepare(`
-			DELETE FROM raw_updates WHERE rowid IN (
-				SELECT r.rowid FROM raw_updates r WHERE r.received_at < ?
-				AND NOT EXISTS (SELECT 1 FROM pending_telegram_dispatch p WHERE p.update_id = r.update_id)
-				ORDER BY r.received_at LIMIT ?
-			)
-		`)
-		.run(rawCutoffSec, BATCH_SIZE).changes;
-	return { rawUpdates: Number(rawUpdates) };
+): { rawUpdates: number } {
+	const cutoff = Math.floor(now / 1000 - rawUpdateDays * DAY_SECONDS);
+	const res = db.prepare(PRUNE_RAW_UPDATES).run(cutoff);
+	return { rawUpdates: Number(res.changes) };
 }

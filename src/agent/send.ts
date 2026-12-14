@@ -1,263 +1,148 @@
-import { groupMessage, type Database } from "../db/db.ts";
+import * as pi from "@earendil-works/pi-durable";
+import * as s from "@earendil-works/pi-schema";
+import { parse as parseMd } from "marked";
+import { type Database, groupMessage } from "../db/db.ts";
+import type { WorkBox } from "../sandbox/box.ts";
 import type { BotApi } from "../telegram/api.ts";
-import { isReactionEmoji } from "../telegram/api.ts";
-import { fileIdFor } from "../media/local-cache.ts";
-import { log } from "../observability/log.ts";
-import { BoxError, type WorkBox } from "../sandbox/box.ts";
 import { insertSentMessage } from "../telegram/ingest.ts";
-import {
-	degradedSendResult,
-	successfulSendResult,
-	type SendComponentOutcome,
-	type SendDegradedOutcome,
-	type SendFile,
-	type SendParams,
-} from "./tools.ts";
-import { classifyTelegramCreateFailure, localFailureCategory, sendMarkdown } from "../telegram/send.ts";
 
-interface AgentSendContext {
-	db: Database;
-	api: BotApi;
-	chatId: number;
-	/** The group's narrowed reaction set; null when every standard reaction is allowed. */
-	allowedReactions: ReadonlySet<string> | null;
-	/** The bot's work box; `files` are only accepted when it has one. */
-	box: WorkBox | null;
-	triggerMessageId: number | null;
-}
+const MB = 1024 * 1024;
+const PHOTO_EXT = /\.(?:jpe?g|png|webp)$/i;
+const STICKER_SQL =
+	"SELECT f.file_id FROM media m JOIN media_file_ids f ON f.file_unique_id = m.file_unique_id WHERE m.short_id = ? ORDER BY f.rowid DESC LIMIT 1";
+const out = (text: string) => ({ output: [{ type: "text" as const, text }] });
+const noRetry = (outcome: string, sent: number[]) => ({
+	...out("no_retry"),
+	details: { sent, outcome },
+	control: { terminate: true as const },
+});
 
-interface SendFailure {
-	failed_component: "message" | "sticker" | "file";
-	failed_outcome: SendComponentOutcome;
-	stage: "telegram_create" | "canonical_persist" | "local_effect";
-	category: string;
-}
+const toHtml = (md: string) =>
+	(parseMd(md, { async: false, gfm: true }) as string)
+		.replace(/<h[1-6][^>]*>([\s\S]*?)<\/h[1-6]>/gi, "<b>$1</b>\n")
+		.replace(/<li[^>]*>/gi, "• ")
+		.replace(/<\/(?:p|li|tr|div)>|<br\s*\/?>/gi, "\n")
+		.replace(/<\/t[hd]>/gi, " | ")
+		.replace(/<a\s+href="(?!https?:\/\/)[^"]*"[^>]*>([\s\S]*?)<\/a>/gi, "$1")
+		.replace(/<a\s+href="(https?:\/\/[^"]+)"[^>]*>/gi, '<a href="$1">')
+		.replace(/<(?!\/?(?:b|strong|i|em|u|s|del|code|pre|a|blockquote)(?:\s|>))[^>]+>/gi, "")
+		.replace(/\n{3,}/g, "\n\n")
+		.trim();
 
-const PHOTO_MAX_BYTES = 10 * 1024 * 1024;
-const DOCUMENT_MAX_BYTES = 50 * 1024 * 1024;
-const PHOTO_EXTENSION = /\.(jpe?g|png|webp)$/i;
+const is4xx = (e: unknown) => {
+	const { code, kind } = (e ?? {}) as { code?: unknown; kind?: unknown };
+	return (
+		typeof code === "number" &&
+		(kind == null || kind === "api") &&
+		code >= 400 &&
+		code < 500 &&
+		code !== 408 &&
+		code !== 429
+	);
+};
 
-interface PreparedFiles {
-	photos: { name: string; bytes: Uint8Array }[];
-	documents: { name: string; bytes: Uint8Array }[];
-}
-
-/**
- * Copy every requested file out of the box before anything is sent, so a missing or oversized
- * file is a retryable error instead of a half-delivered send.
- */
-async function prepareFiles(files: readonly SendFile[] | undefined, box: WorkBox | null): Promise<PreparedFiles> {
-	const prepared: PreparedFiles = { photos: [], documents: [] };
-	if (!files || files.length === 0) return prepared;
-	if (!box) throw new Error("files need a work box, and this bot has none");
-	for (const file of files) {
-		let copy: Awaited<ReturnType<WorkBox["copyOut"]>>;
-		try {
-			copy = await box.copyOut(file.path, DOCUMENT_MAX_BYTES);
-		} catch (error) {
-			throw new Error(`file ${file.path}: ${error instanceof BoxError ? error.message : "copy failed"}`);
-		}
-		const { name, bytes } = copy;
-		const photoCapable = PHOTO_EXTENSION.test(name) && bytes.byteLength <= PHOTO_MAX_BYTES;
-		if (file.as === "photo" && !photoCapable)
-			throw new Error(`file ${file.path}: photos must be jpg/png/webp up to 10 MB; use as: "document"`);
-		const asPhoto = file.as === "photo" || ((file.as ?? "auto") === "auto" && photoCapable);
-		(asPhoto ? prepared.photos : prepared.documents).push({ name, bytes });
-	}
-	return prepared;
-}
-
-/** Reject before any network call; returns the params to send and the sticker file_id, if any. */
-function preflight(
-	params: SendParams,
-	context: AgentSendContext,
-): { params: SendParams; stickerFileId: string | null } {
-	const reject = (category: string, message: string, fields: Record<string, unknown> = {}): never => {
-		log.warn("agent_send", "preflight_failed", {
-			category,
-			trigger_message_id: context.triggerMessageId,
-			...fields,
-		});
-		throw new Error(message);
-	};
-	if (!params.message && !params.rich && !params.sticker && !params.reaction && !params.files?.length)
-		reject("empty_payload", "send requires at least one of message, rich, sticker, files or reaction");
-	if (params.message && params.rich) reject("message_and_rich", "use either message or rich, not both");
-	if (params.reaction != null && params.reply_to == null)
-		reject("reaction_without_target", "reaction requires reply_to: the reaction lands on the replied message");
-	if (params.reaction != null && !isReactionEmoji(params.reaction, context.allowedReactions)) {
-		// Decoration must not cost a whole extra provider turn: drop it when there is content.
-		if (!params.message && !params.rich && !params.sticker && !params.files?.length)
-			reject(
-				"invalid_reaction_emoji",
-				`invalid reaction emoji: ${params.reaction} (use one this group allows${context.allowedReactions ? `: ${[...context.allowedReactions].join(" ")}` : ", e.g. 👍 ❤️ 🔥 🤣 🎉"})`,
-			);
-		log.warn("agent_send", "reaction_dropped", {
-			category: "invalid_reaction_emoji",
-			trigger_message_id: context.triggerMessageId,
-		});
-		params = { ...params, reaction: undefined };
-	}
-	// Any real message of this group may be replied to or reacted on, including old ones found
-	// with tg_messages; only an id that does not exist (an invented one) is refused.
-	if (params.reply_to != null && !groupMessage(context.db, context.chatId, params.reply_to))
-		reject("reply_unknown", `reply_to #${params.reply_to} is not a message of this group; use a real #id`, {
-			reply_to: params.reply_to,
-		});
-	// Resolve the sticker before sending anything: a late failure would make the model retry
-	// and double-send the text.
-	if (!params.sticker) return { params, stickerFileId: null };
-	const row = context.db.prepare("SELECT file_unique_id FROM media WHERE short_id = ?").get(params.sticker) as {
-		file_unique_id: string;
-	} | null;
-	if (!row)
-		throw new Error(
-			`unknown sticker id: ${params.sticker} (use a short_id from the Sticker 目录 or the latest 〔系统附注〕)`,
-		);
-	const fileId = fileIdFor(context.db, row.file_unique_id);
-	if (fileId) return { params, stickerFileId: fileId };
-	log.info("agent", "error");
-	throw new Error(`candidate invariant violated: sticker ${params.sticker} is not sendable by this bot (no file_id)`);
-}
-
-export async function executeAgentSend(requested: SendParams, context: AgentSendContext) {
-	const { params, stickerFileId } = preflight(requested, context);
-	let files: PreparedFiles;
+async function sendText(api: BotApi, chatId: number, md: string, replyTo?: number) {
 	try {
-		files = await prepareFiles(params.files, context.box);
-	} catch (error) {
-		log.warn("agent_send", "preflight_failed", {
-			category: "file_unavailable",
-			trigger_message_id: context.triggerMessageId,
-		});
-		throw error;
+		return await api.sendMessageWithHtml(chatId, toHtml(md) || md, replyTo);
+	} catch (e) {
+		const msg = String((e as { description?: string }).description ?? (e as Error)?.message ?? "");
+		if (!is4xx(e) || (e as { code?: number }).code !== 400 || !/parse|entit/i.test(msg)) throw e;
+		return await api.sendMessage(chatId, md, replyTo);
 	}
-	log.info("agent_send", "started", {
-		has_message: Boolean(params.message),
-		has_rich: Boolean(params.rich),
-		has_sticker: Boolean(params.sticker),
-		has_reaction: params.reaction != null,
-		has_reply: params.reply_to != null,
-		files: files.photos.length + files.documents.length,
-		trigger_message_id: context.triggerMessageId,
+}
+
+const sendSchema = s.obj({
+	message: s.opt(s.str({ maxLength: 4096 })),
+	rich: s.opt(s.str({ maxLength: 32768 })),
+	sticker: s.opt(s.str()),
+	reply_to: s.opt(s.int()),
+	reaction: s.opt(s.str({ maxLength: 16 })),
+	files: s.opt(
+		s.arr(s.obj({ path: s.str(), as: s.opt(s.oneOf(["auto", "photo", "document"])) }), { minItems: 1, maxItems: 10 }),
+	),
+});
+
+export function makeSend(db: Database, chatId: number, api: BotApi, box: WorkBox | null) {
+	return pi.defineTool({
+		name: "send",
+		description: "Send text, files, sticker, or reaction to the group chat.",
+		parameters: sendSchema,
+		callers: ["model"],
+		replay: "unsafe",
+		executionMode: "sequential",
+		async execute(p, _toolApi, ctx) {
+			ctx.abortSignal?.throwIfAborted();
+			if (!(p.message || p.rich || p.sticker || p.files?.length || p.reaction))
+				throw new Error("send requires message, rich, sticker, files, or reaction");
+			if (p.message && p.rich) throw new Error("use either message or rich, not both");
+			if (p.reaction && p.reply_to == null) throw new Error("reaction requires reply_to");
+			if (p.reply_to != null && !groupMessage(db, chatId, p.reply_to))
+				throw new Error(`reply_to #${p.reply_to} invalid`);
+			if (p.message && (!p.message.trim() || [...p.message].length > 4096))
+				throw new Error("message must be 1..4096 chars");
+			if (p.rich && !p.rich.trim()) throw new Error("empty rich message");
+
+			const stickerId = p.sticker
+				? ((db.prepare(STICKER_SQL).get(p.sticker) as { file_id: string } | undefined)?.file_id ?? null)
+				: null;
+			if (p.sticker && !stickerId) throw new Error(`unknown or unsendable sticker: ${p.sticker}`);
+
+			const media: Record<"photo" | "document", { name: string; bytes: Uint8Array }[]> = { photo: [], document: [] };
+			if (p.files?.length) {
+				if (!box) throw new Error("files require a work box");
+				let budget = 50 * MB;
+				for (const f of p.files) {
+					const copy = await box.copyOut(f.path, budget);
+					budget -= copy.bytes.byteLength;
+					const okPhoto = PHOTO_EXT.test(copy.name) && copy.bytes.byteLength <= 10 * MB;
+					if (f.as === "photo" && !okPhoto) throw new Error(`file ${f.path}: photo must be jpg/png/webp <= 10 MB`);
+					media[f.as === "photo" || ((f.as ?? "auto") === "auto" && okPhoto) ? "photo" : "document"].push(copy);
+				}
+			}
+			ctx.abortSignal?.throwIfAborted();
+
+			const sent: number[] = [];
+			let persistFailed = false;
+			const record = (raw: Record<string, unknown>) => {
+				sent.push(raw.message_id as number);
+				try {
+					insertSentMessage(db, raw);
+				} catch {
+					persistFailed = true;
+				}
+			};
+			const replyTo = () => (sent.length ? undefined : p.reply_to);
+
+			try {
+				if (p.rich) {
+					for (let i = 0; i < p.rich.length; i += 3800)
+						record(await sendText(api, chatId, p.rich.slice(i, i + 3800), replyTo()));
+				} else if (p.message) {
+					record(await sendText(api, chatId, p.message, p.reply_to));
+				}
+				for (const kind of ["photo", "document"] as const) {
+					if (!media[kind].length) continue;
+					for (const raw of await api.sendFiles(chatId, kind, media[kind], replyTo())) record(raw);
+				}
+				if (stickerId) record(await api.sendSticker(chatId, stickerId, p.reply_to));
+			} catch (err) {
+				if (!sent.length && is4xx(err)) throw err;
+				return noRetry(sent.length ? "partial" : "unknown", sent);
+			}
+
+			if (p.reaction && p.reply_to != null) {
+				try {
+					await api.setMessageReaction(chatId, p.reply_to, p.reaction);
+				} catch (err) {
+					if (!sent.length) {
+						if (is4xx(err)) throw err;
+						return noRetry("unknown", sent);
+					}
+				}
+			}
+
+			if (persistFailed) return noRetry("committed", sent);
+			return { ...out("ok"), details: { sent }, control: { terminate: true as const } };
+		},
 	});
-	const chatId = context.chatId;
-	const sent: number[] = [];
-	const failures: SendFailure[] = [];
-	let reactedTo: number | null = null;
-
-	const committed = (
-		component: SendFailure["failed_component"],
-		raw: Record<string, unknown>,
-
-		eventKind?: string,
-	) => {
-		const messageId = raw.message_id as number;
-		sent.push(messageId);
-		try {
-			insertSentMessage(context.db, raw);
-		} catch (persistFailure) {
-			failures.push({
-				failed_component: component,
-				failed_outcome: "committed",
-				stage: "canonical_persist",
-				category: localFailureCategory(persistFailure),
-			});
-		}
-		if (eventKind) log.info("agent", eventKind);
-	};
-	const finish = (outcome: SendDegradedOutcome | null) => {
-		if (outcome == null || sent.length > 0) log.info("agent", "send", { reacted: reactedTo != null });
-		if (outcome == null && failures.length === 0) {
-			log.info("agent_send", "committed", {
-				sent_count: sent.length,
-				trigger_message_id: context.triggerMessageId,
-			});
-			return successfulSendResult(sent);
-		}
-		const degraded = outcome ?? "committed";
-		const primary =
-			(degraded === "partial" ? failures.find((failure) => failure.stage === "telegram_create") : undefined) ??
-			failures[0]!;
-		log.info("agent", "send_degraded");
-		log.warn("agent_send", "degraded", {
-			outcome: degraded,
-			component: primary.failed_component,
-			stage: primary.stage,
-			category: primary.category,
-			sent_count: sent.length,
-			trigger_message_id: context.triggerMessageId,
-		});
-		return degradedSendResult({ sent: [...sent], outcome: degraded, ...primary });
-	};
-	/** Only a deterministic rejection before any commit may go back to the model as a retryable error. */
-	const createFailed = (component: SendFailure["failed_component"], error: unknown) => {
-		const failure = classifyTelegramCreateFailure(error);
-		if (failure.outcome === "rejected" && sent.length === 0) {
-			throw error;
-		}
-		failures.push({
-			failed_component: component,
-			failed_outcome: failure.outcome,
-			stage: "telegram_create",
-			category: failure.category,
-		});
-		return finish(sent.length > 0 ? "partial" : "unknown");
-	};
-
-	if (params.message || params.rich) {
-		try {
-			if (params.rich)
-				committed("message", await context.api.sendRichMessage(chatId, params.rich, params.reply_to), "rich_sent");
-			else {
-				const { raw, transport } = await sendMarkdown(context.api, chatId, params.message!, params.reply_to);
-				committed("message", raw, transport === "formatted" ? "markdown_sent" : "plain_fallback");
-			}
-		} catch (error) {
-			return createFailed("message", error);
-		}
-	}
-	// Files follow the text; only the first created message carries the reply.
-	for (const [kind, group] of [
-		["photo", files.photos],
-		["document", files.documents],
-	] as const) {
-		if (group.length === 0) continue;
-		let raws: Record<string, unknown>[];
-		try {
-			raws = await context.api.sendFiles(chatId, kind, group, sent.length === 0 ? params.reply_to : undefined);
-		} catch (error) {
-			return createFailed("file", error);
-		}
-		for (const raw of raws) committed("file", raw, "file_sent");
-	}
-	if (stickerFileId) {
-		let raw: Record<string, unknown>;
-		try {
-			raw = await context.api.sendSticker(chatId, stickerFileId, params.reply_to);
-		} catch (error) {
-			return createFailed("sticker", error);
-		}
-		committed("sticker", raw);
-	}
-	// The reaction is best-effort decoration on the replied message. After a commit its failure
-	// is recorded but never downgrades the delivered message; a reaction-only failure goes back
-	// to the model, since setMessageReaction is idempotent and cannot duplicate a message.
-	if (params.reaction && params.reply_to != null) {
-		try {
-			await context.api.setMessageReaction(chatId, params.reply_to, params.reaction);
-			reactedTo = params.reply_to;
-		} catch (error) {
-			if (sent.length === 0) {
-				throw error;
-			}
-			const category = classifyTelegramCreateFailure(error).category;
-			log.warn("agent_send", "reaction_failed", {
-				category,
-				target_message_id: params.reply_to,
-				trigger_message_id: context.triggerMessageId,
-			});
-		}
-	}
-	return finish(null);
 }

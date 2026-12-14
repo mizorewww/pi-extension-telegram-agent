@@ -3,9 +3,8 @@ import { spawnSync } from "node:child_process";
 import { loadConfig } from "../src/config.ts";
 import { openDb } from "../src/db/db.ts";
 import { BotApi } from "../src/telegram/api.ts";
-import { inspectVideoTranscoder } from "../src/media/video-frames.ts";
 import { BotRuntime } from "../src/agent/runtime.ts";
-import { createInstalledPiModelRuntime, createSharedModelRuntime } from "../src/agent/model-runtime.ts";
+import { createInstalledPiModelRuntime, preflightBotModels } from "../src/agent/model-runtime.ts";
 
 const config = loadConfig();
 const { bot } = config;
@@ -17,17 +16,9 @@ await api.getMe();
 const db = openDb(config.dbPath);
 let runtime: BotRuntime | undefined;
 try {
-	runtime = new BotRuntime(
-		db,
-		bot,
-		config,
-		await createSharedModelRuntime([bot], () => createInstalledPiModelRuntime({ cwd: config.configDir })),
-		{
-			api,
-			decider: null,
-			videoTranscoder: inspectVideoTranscoder(),
-		},
-	);
+	const modelRuntime = await createInstalledPiModelRuntime({ cwd: config.configDir });
+	preflightBotModels(config, modelRuntime);
+	runtime = new BotRuntime(db, bot, config, modelRuntime, { api, decider: null });
 	await runtime.init();
 	const result = await runtime.compactForControl();
 	if (!result.ok) throw new Error(`compaction did not produce a summary: ${result.code}`);

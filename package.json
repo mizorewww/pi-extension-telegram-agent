@@ -22,6 +22,9 @@
 		"@earendil-works/pi-durable": "1.10.0",
 		"@earendil-works/pi-env": "1.10.0",
 		"@earendil-works/pi-schema": "1.10.0",
+		"croner": "11.1.0",
+		"grammy": "1.48.0",
+		"ipaddr.js": "2.5.0",
 		"jiti": "2.7.0",
 		"marked": "18.0.11"
 	},

@@ -1,178 +1,83 @@
-import { transaction as atomic } from "../db/db.ts";
-// Ingestion: raw update -> raw_updates -> canonical messages. Idempotent.
+import type { MessageRow } from "../agent/serialize.ts";
+import { type Database, transaction } from "../db/db.ts";
 
-import type { DatabaseSync as Database } from "node:sqlite";
-import { log } from "../observability/log.ts";
-import { extractUpdateMessage, normalizeMessage, type CanonicalMessage } from "../telegram/normalize.ts";
-import { assignStickerShortId } from "../media/sticker-catalog.ts";
+type Kind = "inserted" | "edited" | "duplicate" | "ignored";
+export type IngestResult = { kind: Kind; chatId?: number; messageId?: number };
+const OTHER = ["animation", "video", "video_note", "document", "voice", "audio"] as const;
+const [COLS, UPD, MEDIA_SQL, REV_SQL, PREV_SQL, BACKFILL_SQL, SHORT_SQL, RAW_SQL] = [
+	"chat_id,message_id,date,thread_id,sender_id,display_name,username,sender_tag,sender_chat,is_bot,text,caption,entities,rich_message,reply_to_message_id,reply_to_sender_id,reply_snapshot,quote,forward_origin,edit_date,media",
+	"UPDATE messages SET text=:text,caption=:caption,entities=:entities,rich_message=:rich_message,reply_to_sender_id=COALESCE(:reply_to_sender_id,reply_to_sender_id),reply_snapshot=COALESCE(reply_snapshot,:reply_snapshot),edit_date=:edit_date WHERE chat_id=:chat_id AND message_id=:message_id",
+	"INSERT INTO media (file_unique_id,kind,mime,sticker_set,sticker_emoji) VALUES (?,?,?,?,?) ON CONFLICT(file_unique_id) DO UPDATE SET mime=COALESCE(excluded.mime,media.mime),sticker_set=COALESCE(excluded.sticker_set,media.sticker_set),sticker_emoji=COALESCE(excluded.sticker_emoji,media.sticker_emoji)",
+	"INSERT OR IGNORE INTO message_revisions (chat_id,message_id,edit_date,text,caption,entities,rich_message) VALUES (:chat_id,:message_id,:edit_date,:text,:caption,:entities,:rich_message)",
+	"SELECT text,caption,entities,rich_message,date,edit_date FROM messages WHERE chat_id=? AND message_id=?",
+	"UPDATE messages SET reply_snapshot=:reply_snapshot WHERE chat_id=:chat_id AND message_id=:message_id AND reply_snapshot IS NULL",
+	"UPDATE media SET short_id='s'||rowid WHERE file_unique_id=? AND short_id IS NULL",
+	"INSERT OR IGNORE INTO raw_updates VALUES (?,?,?)",
+] as const;
+const INS = `INSERT OR IGNORE INTO messages (${COLS}) VALUES (${COLS.replace(/\w+/g, ":$&")})`;
+const json = (v: unknown) => (v != null ? JSON.stringify(v) : null);
+const nameOf = (f: any, sc: any) => (f ? [f.first_name, f.last_name].filter(Boolean).join(" ") : sc?.title) || null;
 
-export interface IngestResult {
-	kind: "inserted" | "edited" | "duplicate" | "ignored";
-	chatId?: number;
-	messageId?: number;
+function runNamed(db: Database, sql: string, params: object, ignore = false) {
+	const stmt = db.prepare(sql);
+	stmt.setAllowBareNamedParameters(true);
+	if (ignore) stmt.setAllowUnknownNamedParameters(true);
+	return stmt.run(params as Record<string, string | number | null>);
 }
-
-/**
- * Persist one raw update and its canonical projection. Must run inside the caller's SQLite
- * transaction (the poller commits it together with the dispatch handoff and the offset).
- */
+function mediaOf(msg: any): Record<string, any> | null {
+	const kind = msg.photo?.length ? "photo" : msg.sticker ? "sticker" : OTHER.find((k) => msg[k]);
+	if (!kind) return null;
+	const m = kind === "photo" ? msg.photo.at(-1) : msg[kind];
+	const sMime = m.is_video ? "video/webm" : m.is_animated ? "application/x-tgsticker" : "image/webp";
+	const fn = typeof m.file_name === "string" ? m.file_name.replace(/[\u0000-\u001f\u007f]+/g, " ").trim() : "";
+	const out: Record<string, any> = { kind, file_unique_id: m.file_unique_id, file_id: m.file_id, width: m.width };
+	Object.assign(out, { height: m.height, mime: kind === "sticker" ? sMime : m.mime_type });
+	if (kind === "sticker") Object.assign(out, { sticker_set: m.set_name, sticker_emoji: m.emoji });
+	if (fn) out.file_name = fn.slice(0, 120);
+	for (const k of ["file_size", "duration"]) if (Number.isSafeInteger(m[k])) out[k] = m[k];
+	return out;
+}
+function persist(db: Database, msg: any, edited = false, ordered = false): { res: IngestResult; row: MessageRow } {
+	const { chat, message_id, date = 0, from = null, sender_chat: sc = null, reply_to_message: r } = msg;
+	const [media, rText, rMedia] = [mediaOf(msg), r ? (r.text ?? r.caption ?? null) : null, r ? mediaOf(r) : null];
+	const rWho = r ? { display_name: nameOf(r.from, r.sender_chat), username: r.from?.username ?? null } : null;
+	const snap = rWho && (rText || rMedia) ? { ...rWho, text: rText, media: rMedia } : null;
+	const row: MessageRow = Object.assign(
+		{ chat_id: chat.id, message_id, date, thread_id: msg.message_thread_id ?? null, edit_date: msg.edit_date ?? null },
+		{ sender_id: from?.id ?? sc?.id ?? null, display_name: nameOf(from, sc), username: from?.username ?? null },
+		{ sender_chat: json(sc), is_bot: from?.is_bot ? 1 : 0, text: msg.text ?? null, caption: msg.caption ?? null },
+		{ entities: json(msg.entities ?? msg.caption_entities), rich_message: json(msg.rich_message), media: json(media) },
+		{ reply_to_message_id: r?.message_id ?? null, reply_to_sender_id: r?.from?.id ?? r?.sender_chat?.id ?? null },
+		{ reply_snapshot: json(snap), quote: json(msg.quote), forward_origin: json(msg.forward_origin), sender_tag: null },
+	);
+	if (media) {
+		const { file_unique_id: uid, file_id: fid, kind } = media;
+		db.prepare(MEDIA_SQL).run(uid, kind, media.mime ?? null, media.sticker_set ?? null, media.sticker_emoji ?? null);
+		db.prepare("INSERT OR IGNORE INTO media_file_ids VALUES (?,?)").run(fid, uid);
+		if (kind === "sticker") db.prepare(SHORT_SQL).run(uid);
+	}
+	const id = { chatId: chat.id as number, messageId: message_id as number };
+	const ex: any = edited ? db.prepare(PREV_SQL).get(chat.id, message_id) : null;
+	if (ex) {
+		const same = row.edit_date === ex.edit_date && (!ordered || ex.text === row.text);
+		if (ex.edit_date != null && row.edit_date != null && (row.edit_date < ex.edit_date || same))
+			return { res: { kind: "duplicate", ...id }, row };
+		runNamed(db, REV_SQL, { ...ex, chat_id: chat.id, message_id, edit_date: ex.edit_date ?? ex.date }, true);
+		runNamed(db, UPD, row, true);
+		return { res: { kind: "edited", ...id }, row };
+	}
+	if (runNamed(db, INS, row).changes) return { res: { kind: "inserted", ...id }, row };
+	if (row.reply_snapshot) runNamed(db, BACKFILL_SQL, row, true);
+	return { res: { kind: "duplicate", ...id }, row };
+}
 export function ingestUpdate(db: Database, update: any, groupChatId: number): IngestResult {
-	const updateId = update.update_id as number;
-
-	// 1. store raw update (update_id dedupe)
-	const raw = db
-		.prepare("INSERT OR IGNORE INTO raw_updates (update_id, received_at, json) VALUES (?, ?, ?)")
-		.run(updateId, Math.floor(Date.now() / 1000), JSON.stringify(update));
+	const raw = db.prepare(RAW_SQL).run(update.update_id, Math.floor(Date.now() / 1000), JSON.stringify(update));
 	if (raw.changes === 0) return { kind: "duplicate" };
-
-	// 2. extract message; ignore non-message updates
-	const payload = extractUpdateMessage(update);
-	if (!payload) return { kind: "ignored" };
-	const msg = payload.message;
-	if (msg.chat.id !== groupChatId) return { kind: "ignored" };
-
-	const canonical = normalizeMessage(msg, payload.edited ? msg.edit_date : null);
-	recordMedia(db, canonical); // media identity/file_id tracked even for duplicate messages
-
-	const result = payload.edited ? editMessage(db, canonical) : insertMessage(db, canonical);
-	if (canonical.rich_truncated && (result.kind === "inserted" || result.kind === "edited")) {
-		log.warn("telegram_ingest", "rich_parse_truncated", { message_id: canonical.message_id });
-	}
-	return result;
+	const msg = update.message ?? update.edited_message;
+	if (!msg || msg.chat?.id !== groupChatId) return { kind: "ignored" };
+	return persist(db, msg, Boolean(!update.message && update.edited_message)).res;
 }
-
-/** Persist media identity (shared file_unique_id) and the bot's file_id mapping. */
-function recordMedia(db: Database, m: CanonicalMessage): void {
-	if (!m.media) return;
-	const media = m.media;
-	db.prepare(
-		`INSERT INTO media (file_unique_id, kind, mime, sticker_set, sticker_emoji)
-		 VALUES (?, ?, ?, ?, ?)
-		 ON CONFLICT(file_unique_id) DO UPDATE SET
-		   mime = COALESCE(excluded.mime, media.mime),
-		   sticker_set = COALESCE(excluded.sticker_set, media.sticker_set),
-		   sticker_emoji = COALESCE(excluded.sticker_emoji, media.sticker_emoji)`,
-	).run(media.file_unique_id, media.kind, media.mime ?? null, media.sticker_set ?? null, media.sticker_emoji ?? null);
-	db.prepare("INSERT OR IGNORE INTO media_file_ids (file_id, file_unique_id) VALUES (?, ?)").run(
-		media.file_id,
-		media.file_unique_id,
-	);
-	if (media.kind === "sticker") assignStickerShortId(db, media.file_unique_id);
-}
-
-function insertMessage(db: Database, m: CanonicalMessage): IngestResult {
-	const res = db
-		.prepare(
-			`INSERT OR IGNORE INTO messages (
-				chat_id, message_id, date, thread_id, sender_id, display_name, username,
-				sender_tag, sender_chat, is_bot, text, caption, entities, rich_message,
-				reply_to_message_id, reply_to_sender_id, reply_snapshot, quote, forward_origin, edit_date, media
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		)
-		.run(
-			m.chat_id,
-			m.message_id,
-			m.date,
-			m.thread_id,
-			m.sender_id,
-			m.display_name,
-			m.username,
-			m.sender_tag,
-			m.sender_chat,
-			m.is_bot ? 1 : 0,
-			m.text,
-			m.caption,
-			m.entities ? JSON.stringify(m.entities) : null,
-			m.rich_message,
-			m.reply_to_message_id,
-			m.reply_to_sender_id,
-			m.reply_snapshot ? JSON.stringify(m.reply_snapshot) : null,
-			m.quote ? JSON.stringify(m.quote) : null,
-			m.forward_origin ? JSON.stringify(m.forward_origin) : null,
-			m.edit_date,
-			m.media ? JSON.stringify(m.media) : null,
-		);
-	if (res.changes === 0) {
-		if (m.reply_snapshot) {
-			db.prepare(
-				"UPDATE messages SET reply_snapshot = ? WHERE chat_id = ? AND message_id = ? AND reply_snapshot IS NULL",
-			).run(JSON.stringify(m.reply_snapshot), m.chat_id, m.message_id);
-		}
-		return { kind: "duplicate", chatId: m.chat_id, messageId: m.message_id };
-	}
-	return { kind: "inserted", chatId: m.chat_id, messageId: m.message_id };
-}
-
-function editMessage(db: Database, m: CanonicalMessage, ordered = false): IngestResult {
-	const existing = db
-		.prepare(
-			"SELECT text, caption, entities, rich_message, date, edit_date FROM messages WHERE chat_id = ? AND message_id = ?",
-		)
-		.get(m.chat_id, m.message_id) as {
-		text: string | null;
-		caption: string | null;
-		entities: string | null;
-		rich_message: string | null;
-		date: number;
-		edit_date: number | null;
-	} | null;
-	if (!existing) {
-		// edit arrived for a message we never saw (started mid-history): store as new
-		return insertMessage(db, m);
-	}
-	if (
-		existing.edit_date != null &&
-		m.edit_date != null &&
-		(m.edit_date < existing.edit_date || (m.edit_date === existing.edit_date && (!ordered || existing.text === m.text)))
-	) {
-		return { kind: "duplicate", chatId: m.chat_id, messageId: m.message_id };
-	}
-	// revision history: keep the superseded version, keyed by *its own* time — the original
-	// version uses the message date, an edited version its edit_date. Keying by the incoming
-	// edit's time would collide with the previous revision on the second edit and silently
-	// drop it (INSERT OR IGNORE).
-	// NOTE: the media column is not updated on edit (editMessageMedia is not handled);
-	// media identity/file_id mappings from edits are still tracked via recordMedia in ingestUpdate.
-	db.prepare(
-		"INSERT OR IGNORE INTO message_revisions (chat_id, message_id, edit_date, text, caption, entities, rich_message) VALUES (?, ?, ?, ?, ?, ?, ?)",
-	).run(
-		m.chat_id,
-		m.message_id,
-		existing.edit_date ?? existing.date,
-		existing.text,
-		existing.caption,
-		existing.entities,
-		existing.rich_message,
-	);
-	db.prepare(
-		"UPDATE messages SET text = ?, caption = ?, entities = ?, rich_message = ?, reply_to_sender_id = COALESCE(?, reply_to_sender_id), reply_snapshot = COALESCE(reply_snapshot, ?), edit_date = ? WHERE chat_id = ? AND message_id = ?",
-	).run(
-		m.text,
-		m.caption,
-		m.entities ? JSON.stringify(m.entities) : null,
-		m.rich_message,
-		m.reply_to_sender_id,
-		m.reply_snapshot ? JSON.stringify(m.reply_snapshot) : null,
-		m.edit_date,
-		m.chat_id,
-		m.message_id,
-	);
-	return { kind: "edited", chatId: m.chat_id, messageId: m.message_id };
-}
-
-/** Persist a known control-menu edit through the same canonical/revision path as Telegram edits. */
+export const insertSentMessage = (db: Database, raw: any): MessageRow => persist(db, raw).row;
 export function persistEditedControlMessage(db: Database, raw: Record<string, unknown>): void {
-	const canonical = normalizeMessage(raw, typeof raw.edit_date === "number" ? raw.edit_date : null);
-	atomic(db, () => editMessage(db, canonical, true));
-}
-
-/** Insert a message we just sent via Bot API (send tool). Dedupes against the later poller echo. */
-export function insertSentMessage(db: Database, rawMsg: unknown): CanonicalMessage {
-	const canonical = normalizeMessage(rawMsg);
-	recordMedia(db, canonical); // don't rely on the poller echo to fill file_id mappings
-	insertMessage(db, canonical);
-	if (canonical.rich_truncated) {
-		log.warn("telegram_ingest", "rich_parse_truncated", { message_id: canonical.message_id });
-	}
-	return canonical;
+	transaction(db, () => persist(db, raw, true, true));
 }
