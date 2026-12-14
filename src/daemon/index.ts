@@ -120,16 +120,19 @@ let maintenanceRunning: Promise<void> | null = null;
 async function runRetentionMaintenance(): Promise<void> {
 	const through = await runtime.admittedThrough();
 	const now = Date.now();
-	const totals = { rawUpdates: 0, messageEvents: 0 };
+	let cursor = 0;
+	const totals = { rawUpdates: 0, messageEvents: 0, mediaFailed: 0 };
 	while (!stopping) {
 		const batch = applyRetention(db, config.retention, through, now);
-		const media = pruneMediaCache(db, mediaDir, now);
+		const media = pruneMediaCache(db, mediaDir, now, cursor);
+		cursor = media.cursor;
+		totals.mediaFailed += media.failed;
 		totals.rawUpdates += batch.rawUpdates;
 		totals.messageEvents += batch.messageEvents;
 		if (!batch.rawUpdates && !batch.messageEvents && !media.scanned) break;
 		await setImmediate(); // Drain old backlog in bounded transactions without blocking live messages.
 	}
-	if (totals.rawUpdates || totals.messageEvents) log.info("daemon", "retention_pruned", totals);
+	if (totals.rawUpdates || totals.messageEvents || totals.mediaFailed) log.info("daemon", "retention_pruned", totals);
 	db.exec("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
 }
 const maintenance = () => {

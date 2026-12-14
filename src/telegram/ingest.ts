@@ -108,7 +108,7 @@ function insertMessage(db: Database, m: CanonicalMessage): IngestResult {
 		const cached = db
 			.prepare("SELECT json_extract(vision, '$.text') AS text FROM media WHERE file_unique_id = ?")
 			.get(m.media.file_unique_id) as { text: string | null } | null;
-		if (cached?.text) appendMediaUpdateEvents(db, m.media.file_unique_id, cached.text);
+		if (cached?.text) appendMediaUpdateEvents(db, m.media.file_unique_id, cached.text, m);
 	}
 	return { kind: "inserted", chatId: m.chat_id, messageId: m.message_id };
 }

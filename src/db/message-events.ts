@@ -72,7 +72,12 @@ export function listRecentMessageEvents(
 }
 
 /** Append immutable provider deltas for every canonical message that references this media. */
-export function appendMediaUpdateEvents(db: Database, fileUniqueId: string, text: string): number {
+export function appendMediaUpdateEvents(
+	db: Database,
+	fileUniqueId: string,
+	text: string,
+	only?: { chat_id: number; message_id: number },
+): number {
 	const normalized = text.trim();
 	if (!normalized) return 0;
 	const revisionHex = createHash("sha256").update(normalized).digest("hex").slice(0, 12);
@@ -85,6 +90,7 @@ export function appendMediaUpdateEvents(db: Database, fileUniqueId: string, text
 			json_object('file_unique_id', ?, 'media_kind', COALESCE(json_extract(media, '$.kind'), 'media'), 'text', ?)
 		FROM messages
 		WHERE media IS NOT NULL AND CAST(json_extract(media, '$.file_unique_id') AS TEXT) = ?
+ ${only ? "AND chat_id=? AND message_id=?" : ""}
 	`)
 		.run(
 			revisionHex,
@@ -93,6 +99,7 @@ export function appendMediaUpdateEvents(db: Database, fileUniqueId: string, text
 			fileUniqueId,
 			normalized,
 			fileUniqueId,
+			...(only ? [only.chat_id, only.message_id] : []),
 		);
 	return Number(result.changes);
 }
