@@ -15,6 +15,7 @@ import { WorkBox } from "../sandbox/box.ts";
 import { BOX_RESET_CHECK_MS, runWeeklyBoxReset } from "../sandbox/schedule.ts";
 import type { TaskManager } from "../tasks/manager.ts";
 import type { BotApi } from "../telegram/api.ts";
+import { SemanticIndex } from "../tools/semantic.ts";
 import { describeCrons, removeCron, tickCrons } from "./cron.ts";
 import type { Decider } from "./decider.ts";
 import { chatModelIssue, createInstalledPiModelRuntime, preflightBotModels, refreshCatalog } from "./model-runtime.ts";
@@ -60,6 +61,7 @@ export class BotRuntime {
 	private boxResetRun?: Promise<void>;
 	private typingId?: ReturnType<typeof setInterval>;
 	readonly workBox: WorkBox | null;
+	private readonly semantic: SemanticIndex | null;
 	constructor(
 		private db: Database,
 		readonly bot: BotConfig,
@@ -68,6 +70,9 @@ export class BotRuntime {
 		private deps: { api: BotApi; decider: Decider | null },
 	) {
 		this.workBox = bot.tools.sandbox && config.sandbox ? new WorkBox(config.sandbox) : null;
+		this.semantic = config.semantic
+			? new SemanticIndex(db, config.groupChatId, config.semantic, () => this.models)
+			: null;
 	}
 	get catalog() {
 		return this.models;
@@ -86,7 +91,7 @@ export class BotRuntime {
 			},
 			resetBox: () => this.resetBox("tool"),
 		};
-		for (const ext of await buildTools(this.db, this.config, this.deps.api, this.workBox, toolHost))
+		for (const ext of await buildTools(this.db, this.config, this.deps.api, this.workBox, toolHost, this.semantic))
 			registry.install(ext);
 		const done = () => {
 			this.setTyping(false);
@@ -139,6 +144,7 @@ export class BotRuntime {
 		this.persona = readFileSync(b.personaPath, "utf8");
 		await this.configureModel(b, "startup");
 		this.harness.resume();
+		this.semantic?.start();
 		if (b.tools.send) {
 			const tick = () => {
 				this.cronRun ??= tickCrons(this.db, (j) => this.fireCron(j))
@@ -521,7 +527,11 @@ export class BotRuntime {
 		try {
 			await this.harness?.close(bg);
 		} finally {
-			await this.workBox?.interrupt();
+			try {
+				await this.semantic?.stop();
+			} finally {
+				await this.workBox?.interrupt();
+			}
 		}
 	}
 }

@@ -11,10 +11,11 @@ import { TaskManager } from "../tasks/manager.ts";
 import type { BotApi } from "../telegram/api.ts";
 import { queryMessages } from "../tools/messages.ts";
 import { runTinyFishTool } from "../tools/search.ts";
+import { type SemanticIndex, semanticMessages } from "../tools/semantic.ts";
 import { addCron, describeCrons, removeCron } from "./cron.ts";
 import { telegramCodemode } from "./extensions/codemode.ts";
 import { makeSend } from "./send.ts";
-import { messagesTool } from "./tools.ts";
+import { messagesTool, messagesToolWithSemantic } from "./tools.ts";
 
 export interface ToolHost {
 	harness: () => pi.Harness;
@@ -82,6 +83,7 @@ export async function buildTools(
 	api: BotApi,
 	box: WorkBox | null,
 	host?: ToolHost,
+	semantic?: SemanticIndex | null,
 ): Promise<pi.Extension[]> {
 	const tools: pi.ToolRegistration[] = [];
 	const chatId = config.groupChatId;
@@ -127,12 +129,24 @@ export async function buildTools(
 		);
 	if (codemode)
 		tools.push(
-			pi.defineTool({
-				...messagesTool(),
-				callers: ["model", "tools"],
-				replay: "safe",
-				execute: async (a) => structured(queryMessages(db, chatId, a)),
-			}),
+			semantic
+				? pi.defineTool({
+						...messagesToolWithSemantic(),
+						callers: ["model", "tools"],
+						replay: "safe",
+						execute: async (a, _t, ctx) => {
+							if (a.semantic === undefined) return structured(queryMessages(db, chatId, a));
+							ctx.abortSignal?.throwIfAborted();
+							const query = { ...a, semantic: a.semantic };
+							return structured(await semanticMessages(db, chatId, semantic, query, ctx.abortSignal));
+						},
+					})
+				: pi.defineTool({
+						...messagesTool(),
+						callers: ["model", "tools"],
+						replay: "safe",
+						execute: async (a) => structured(queryMessages(db, chatId, a)),
+					}),
 		);
 	if (box) {
 		tools.push(
