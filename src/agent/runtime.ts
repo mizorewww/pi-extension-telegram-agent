@@ -18,7 +18,7 @@ import type { TaskManager } from "../tasks/manager.ts";
 import type { BotApi } from "../telegram/api.ts";
 import { SemanticIndex } from "../tools/semantic.ts";
 import { describeCrons, removeCron, tickCrons } from "./cron.ts";
-import type { Decider, DeciderMedia } from "./decider.ts";
+import { DEFAULT_DECIDER_THRESHOLD, type Decider, type DeciderMedia } from "./decider.ts";
 import { chatModelIssue, createInstalledPiModelRuntime, preflightBotModels, refreshCatalog } from "./model-runtime.ts";
 import { buildSystemPrompt, REPLY_RECOVERY_PROMPT, SYSTEM_NOTE_LABEL } from "./prompt.ts";
 import { guardModels } from "./provider-guard.ts";
@@ -37,9 +37,11 @@ export const TelegramState = pi.defineDoc<{ epoch: number; release: string; stic
 });
 
 type ModelSel = Pick<BotConfig, "provider" | "model" | "reasoningEffort">;
+type AmbientPending = { updateId: number; row: MessageRow };
 
 const release: string = JSON.parse(readFileSync(findPackageJSON(".", import.meta.url)!, "utf8")).version;
 const RESERVE = 16_384;
+const AMBIENT_RETRY_MS = 100;
 const DECIDER_MAX_MEDIA = 4;
 const DECIDER_MEDIA_WAIT_MS = 3_000;
 const FOREGROUND_IMAGE_WAIT_MS = 5_000;
@@ -56,6 +58,9 @@ export class BotRuntime {
 	private stopping = false;
 	private changing = false;
 	private doneAt = 0;
+	private ambientPending: AmbientPending | null = null;
+	private ambientTimer?: ReturnType<typeof setTimeout>;
+	private ambientRun?: Promise<void>;
 	private cronId?: ReturnType<typeof setInterval>;
 	private cronRun?: Promise<void>;
 	private boxResetId?: ReturnType<typeof setInterval>;
@@ -90,7 +95,7 @@ export class BotRuntime {
 	async init(): Promise<void> {
 		if (this.win(true) <= RESERVE) throw new Error("main model context window must exceed 16384 tokens");
 		await this.workBox?.ensure();
-		this.vision.warnIfNoVideoTranscoder();
+		if (this.config.media.maxPerTurn > 0) this.vision.warnIfNoVideoTranscoder();
 		const b = this.bot;
 		this.stickers = await loadStickers(this.db, this.deps.api, b.stickerSets);
 		const registry = pi.createRegistry();
@@ -107,6 +112,7 @@ export class BotRuntime {
 		const done = () => {
 			this.setTyping(false);
 			this.doneAt = Date.now();
+			this.scheduleAmbient();
 		};
 		const isRoot = (api: { conversationId: pi.ConversationId }) => api.conversationId === this.conversation?.id;
 		const genHook = pi.hook(pi.GenerationTask, {
@@ -224,6 +230,7 @@ export class BotRuntime {
 		return { state, epoch: st.epoch, provider: this.bot.provider, model: this.bot.model, usage };
 	}
 	private async configureModel(sel: ModelSel, mode: "startup" | "switch" | "new"): Promise<number> {
+		if (mode !== "startup") this.clearAmbient();
 		const id = this.conversation.id;
 		const [prev, agent] = await Promise.all([
 			this.harness.snapshot(TelegramState, id, bg),
@@ -344,6 +351,95 @@ export class BotRuntime {
 		if (recentNotes.length) notes.unshift(...recentNotes);
 		return { notes, images };
 	}
+	private clearAmbient(): void {
+		this.ambientPending = null;
+		clearTimeout(this.ambientTimer);
+		this.ambientTimer = undefined;
+	}
+	private async decideAmbient(row: MessageRow): Promise<boolean> {
+		const decider = this.deps.decider;
+		if (!decider) return !row.is_bot;
+		const prev = recentGroupMessages(this.db, this.config.groupChatId, 6, row.message_id - 1);
+		const earlierNotes = prev.map((x) => this.cachedNote(x)).filter((n): n is string => Boolean(n));
+		const earlier = [renderMessages(this.db, prev), ...earlierNotes].filter(Boolean).join("\n").slice(-6_000);
+		const recent = [renderMessages(this.db, [row]), this.cachedNote(row)].filter(Boolean).join("\n").slice(-6_000);
+		const media = decider.seesImages ? await this.deciderMedia(prev, row) : [];
+		const prob = await decider.decide({ earlier, recent, media });
+		return prob == null ? !row.is_bot : prob >= (this.bot.decider?.threshold ?? DEFAULT_DECIDER_THRESHOLD);
+	}
+	private async hasUnansweredUser(): Promise<boolean> {
+		const [view, inbox] = await Promise.all([
+			this.conversation.context(bg),
+			this.harness.snapshot(pi.InboxDoc, this.conversation.id, bg),
+		]);
+		return (
+			Boolean(inbox?.items.some((i) => i.mode === "write")) ||
+			view.messages.findLast((m) => m.role !== "system")?.role === "user"
+		);
+	}
+	private scheduleAmbient(minDelay = 0): void {
+		if (this.stopping || this.changing || this.ambientRun || !this.ambientPending || !this.deps.decider) return;
+		clearTimeout(this.ambientTimer);
+		const delay = Math.max(minDelay, this.bot.cooldownMs - (Date.now() - this.doneAt));
+		this.ambientTimer = setTimeout(() => {
+			this.ambientTimer = undefined;
+			this.runAmbient();
+		}, delay).unref();
+	}
+	private runAmbient(): void {
+		if (this.stopping || this.changing || this.ambientRun || !this.ambientPending) return;
+		const pending = this.ambientPending;
+		let retry: number | undefined;
+		this.ambientRun = this.flushAmbient()
+			.then((d) => {
+				retry = d ?? undefined;
+			})
+			.catch((err: unknown) => {
+				if (this.ambientPending === pending) this.clearAmbient();
+				if (!this.stopping && !(err instanceof pi.ConversationBusy)) log.warn("ambient", "failed");
+			})
+			.finally(() => {
+				this.ambientRun = undefined;
+				if (this.ambientPending) this.scheduleAmbient(retry);
+			});
+	}
+	private async flushAmbient(): Promise<number | null> {
+		const pending = this.ambientPending;
+		if (!pending || this.stopping || this.changing || !this.deps.decider) return null;
+		const st = await this.samplingState();
+		if (st === "stopping") {
+			this.clearAmbient();
+			return null;
+		}
+		if (st !== "idle") return st === "cooldown" ? 1 : AMBIENT_RETRY_MS;
+		if (this.ambientPending !== pending) return null;
+		if (!(await this.hasUnansweredUser())) {
+			if (this.ambientPending === pending) this.ambientPending = null;
+			return null;
+		}
+		if (this.stopping || this.changing || this.ambientPending !== pending) return null;
+		const row = groupMessage(this.db, this.config.groupChatId, pending.row.message_id) ?? pending.row;
+		const speak = await this.decideAmbient(row);
+		if (this.ambientPending !== pending) return null;
+		if (!speak || this.stopping) {
+			this.ambientPending = null;
+			return null;
+		}
+		if (this.changing) return AMBIENT_RETRY_MS;
+		const after = await this.samplingState();
+		if (after === "stopping") {
+			this.clearAmbient();
+			return null;
+		}
+		if (after !== "idle") return after === "cooldown" ? 1 : AMBIENT_RETRY_MS;
+		if (this.ambientPending !== pending || !(await this.hasUnansweredUser())) {
+			if (this.ambientPending === pending) this.ambientPending = null;
+			return null;
+		}
+		this.ambientPending = null;
+		await this.conversation.submit({ type: "continue", requestId: `ambient:${pending.updateId}` }, bg);
+		return null;
+	}
 	async admitTelegram(input: IncomingMessage): Promise<TriggerResult> {
 		if (this.stopping || this.changing) return "skipped_stopping";
 		const { row, kind, direct } = input;
@@ -354,26 +450,55 @@ export class BotRuntime {
 		);
 		if (existing) return existing.type === "input" ? "started" : "recorded";
 		let speak = Boolean(direct);
-		if (!speak && kind === "inserted") {
+		let latch = false;
+		let retryDelay = 0;
+		const pending = !direct && kind === "inserted" && this.deps.decider ? { updateId: input.updateId, row } : null;
+		let media: { notes: string[]; images: ImageContent[] } | undefined;
+		if (direct) this.clearAmbient();
+		else if (kind === "inserted") {
 			if (!this.deps.decider) speak = !row.is_bot;
 			else {
 				const st = await this.samplingState();
 				if (st === "stopping") return "skipped_stopping";
-				if (st === "idle") {
-					const prev = recentGroupMessages(this.db, this.config.groupChatId, 6, row.message_id - 1);
-					const earlierNotes = prev.map((x) => this.cachedNote(x)).filter((n): n is string => Boolean(n));
-					const earlier = [renderMessages(this.db, prev), ...earlierNotes].filter(Boolean).join("\n").slice(-6_000);
-					const recent = [renderMessages(this.db, [row]), this.cachedNote(row)]
-						.filter(Boolean)
-						.join("\n")
-						.slice(-6_000);
-					const media = this.deps.decider.seesImages ? await this.deciderMedia(prev, row) : [];
-					const prob = await this.deps.decider.decide({ earlier, recent, media });
-					speak = prob == null ? !row.is_bot : prob >= this.bot.decider!.threshold;
+				this.clearAmbient();
+				if (st === "idle" && !this.ambientRun) {
+					this.ambientPending = pending;
+					let finish!: () => void;
+					const run = new Promise<void>((r) => {
+						finish = r;
+					});
+					this.ambientRun = run;
+					try {
+						const decided = await this.decideAmbient(row);
+						if (this.stopping || this.changing) return "skipped_stopping";
+						if (this.ambientPending === pending && decided) {
+							const after = await this.samplingState();
+							if (after === "stopping") return "skipped_stopping";
+							if (this.ambientPending === pending) {
+								if (after === "idle") {
+									speak = true;
+									media = await this.mediaForTurn(row, true, kind);
+									if (this.stopping || this.changing) return "skipped_stopping";
+									if (this.ambientPending !== pending) speak = false;
+								} else {
+									latch = true;
+									retryDelay = after === "cooldown" ? 0 : AMBIENT_RETRY_MS;
+								}
+							}
+						}
+					} finally {
+						if (this.ambientPending === pending) this.ambientPending = null;
+						if (this.ambientRun === run) this.ambientRun = undefined;
+						finish();
+						if (this.ambientPending) this.scheduleAmbient();
+					}
+				} else {
+					latch = true;
+					retryDelay = st === "busy" || st === "compacting" ? AMBIENT_RETRY_MS : 0;
 				}
 			}
 		}
-		const { notes, images } = await this.mediaForTurn(row, speak, kind);
+		const { notes, images } = media ?? (await this.mediaForTurn(row, speak, kind));
 		if (this.stopping || this.changing) return "skipped_stopping";
 		const editRep = row.reply_to_message_id != null ? ` ↪ #${row.reply_to_message_id}:` : "";
 		const line =
@@ -395,6 +520,12 @@ export class BotRuntime {
 				: { type: "write", requestId, entry: { kind: "telegram.message", model, data } },
 			bg,
 		);
+		if (latch && pending && !this.stopping && !this.changing && this.deps.decider) {
+			if (!this.ambientPending || pending.updateId >= this.ambientPending.updateId) {
+				this.ambientPending = pending;
+				this.scheduleAmbient(retryDelay);
+			}
+		}
 		return speak ? "started" : "recorded";
 	}
 	private async repairReply(ctx: Context) {
@@ -430,6 +561,7 @@ export class BotRuntime {
 			const prev = this.models;
 			this.models = cand;
 			this.deps.decider = decider;
+			if (!decider) this.clearAmbient();
 			await prev.settleCredentialWrites().catch(() => {});
 		} catch (err) {
 			await cand.settleCredentialWrites().catch(() => {});
@@ -449,6 +581,7 @@ export class BotRuntime {
 			return fail("failed");
 		} finally {
 			this.changing = false;
+			this.scheduleAmbient();
 		}
 	}
 	async changeModelForControl(prov: string, id: string, persist: (s: ModelSel) => { rollback(): void }) {
@@ -469,6 +602,7 @@ export class BotRuntime {
 				const same = prov === this.bot.provider && id === this.bot.model;
 				const epoch = same ? (await this.state()).epoch : await this.configureModel(sel, "switch");
 				Object.assign(this.bot, sel);
+				this.clearAmbient();
 				return { ok: true as const, epoch, reasoningEffort: sel.reasoningEffort };
 			} catch {
 				write?.rollback();
@@ -491,6 +625,7 @@ export class BotRuntime {
 	}
 	newSessionForControl() {
 		return this.runControl(async () => {
+			this.clearAmbient();
 			await this.conversation.abort(bg);
 			await this.tasks?.clear();
 			this.setTyping(false);
@@ -525,6 +660,7 @@ export class BotRuntime {
 			await this.noteBoxReset();
 		} finally {
 			this.changing = false;
+			this.scheduleAmbient();
 		}
 	}
 	async resetBoxForControl() {
@@ -556,17 +692,27 @@ export class BotRuntime {
 			content: `[系统] [cron ${j.id} · ${j.schedule}] ${j.prompt}`,
 		};
 		return this.conversation.submit(req, bg).then(
-			() => true,
+			() => {
+				this.clearAmbient();
+				return true;
+			},
 			() => false,
 		);
 	}
 	async stop(): Promise<void> {
 		this.stopping = true;
+		this.clearAmbient();
 		this.setTyping(false);
 		clearInterval(this.cronId);
 		clearInterval(this.boxResetId);
 		try {
-			await Promise.allSettled([this.cronRun, this.boxResetRun, this.vision.stop(), this.semantic?.stop()]);
+			await Promise.allSettled([
+				this.cronRun,
+				this.boxResetRun,
+				this.ambientRun,
+				this.vision.stop(),
+				this.semantic?.stop(),
+			]);
 			await this.harness?.close(bg);
 		} finally {
 			await this.workBox?.interrupt();
