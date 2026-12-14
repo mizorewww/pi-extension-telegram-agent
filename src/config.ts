@@ -28,6 +28,17 @@ import { DEFAULT_DECIDER_THRESHOLD } from "./agent/decider.ts";
 
 /** Pi keeps this much room for the next response; compaction_threshold must leave it free. */
 export const MIN_COMPACTION_RESERVE = 16_384;
+export const CONFIG_DEFAULTS = {
+	context_window: 65_536,
+	reasoning_effort: "off",
+	cache_retention: "short",
+	compaction_keep_recent: 20_000,
+	cooldown_ms: 2000,
+	provider_timeout_ms: 300_000,
+	provider_retries: 2,
+	raw_update_retention_days: 30,
+	message_event_retention_days: 365,
+} as const;
 export const DEFAULT_BOX_IMAGE = "tg-box:5";
 export const DEFAULT_SEMANTIC_DIMENSIONS = 768;
 
@@ -340,7 +351,7 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 	if (!identityOnly && !model)
 		errors.push(`[config] provider "${provider}" has no model; select both in config or Pi /model`);
 
-	const contextWindow = raw.context_window ?? 65_536;
+	const contextWindow = raw.context_window ?? CONFIG_DEFAULTS.context_window;
 	const maxThreshold = contextWindow - MIN_COMPACTION_RESERVE;
 	const media = raw.media ?? {};
 	const mediaMode = media.mode ?? "off";
@@ -356,7 +367,7 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		name: trim(raw.name) || "bot",
 		token: identityOnly ? "" : (env[raw.token_env] ?? ""),
 		personaPath: resolvePath(rootDir, raw.persona_path),
-		cooldownMs: raw.cooldown_ms ?? 2000,
+		cooldownMs: raw.cooldown_ms ?? CONFIG_DEFAULTS.cooldown_ms,
 		decider: raw.decider
 			? {
 					...splitModelRef(raw.decider.model),
@@ -366,13 +377,13 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 			: null,
 		provider,
 		model,
-		reasoningEffort: raw.reasoning_effort ?? "off",
+		reasoningEffort: raw.reasoning_effort ?? CONFIG_DEFAULTS.reasoning_effort,
 		compactionThreshold,
-		compactionKeepRecent: raw.compaction_keep_recent ?? 20_000,
+		compactionKeepRecent: raw.compaction_keep_recent ?? CONFIG_DEFAULTS.compaction_keep_recent,
 		compactionModel: raw.compaction_model ? splitModelRef(raw.compaction_model) : null,
-		cacheRetention: raw.cache_retention ?? "short",
-		providerTimeoutMs: raw.provider_timeout_ms ?? 300_000,
-		providerRetries: raw.provider_retries ?? 2,
+		cacheRetention: raw.cache_retention ?? CONFIG_DEFAULTS.cache_retention,
+		providerTimeoutMs: raw.provider_timeout_ms ?? CONFIG_DEFAULTS.provider_timeout_ms,
+		providerRetries: raw.provider_retries ?? CONFIG_DEFAULTS.provider_retries,
 		tools: {
 			send: tools.send !== false,
 			search: tools.search === true,
@@ -414,8 +425,8 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		sandbox: raw.sandbox === undefined ? null : sandboxConfig(raw.sandbox, timezone),
 		tasks: raw.tasks === undefined ? null : tasksConfig(rootDir, raw.tasks),
 		retention: {
-			rawUpdateDays: raw.raw_update_retention_days ?? 30,
-			messageEventDays: raw.message_event_retention_days ?? 365,
+			rawUpdateDays: raw.raw_update_retention_days ?? CONFIG_DEFAULTS.raw_update_retention_days,
+			messageEventDays: raw.message_event_retention_days ?? CONFIG_DEFAULTS.message_event_retention_days,
 		},
 		telegramAdmins: raw.telegram_admins ?? [],
 	};

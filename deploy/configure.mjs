@@ -10,6 +10,7 @@ import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { compile } from "@earendil-works/pi-schema";
 import {
+	CONFIG_DEFAULTS,
 	configDirectory,
 	configSchema,
 	DEFAULT_BOX_IMAGE,
@@ -23,6 +24,7 @@ import {
 	createInstalledPiModelRuntime,
 	loadPiModelDefaults,
 	preflightBotModels,
+	refreshCatalog,
 } from "../dist/src/agent/model-runtime.js";
 import { DEFAULT_DECIDER_MODEL, DEFAULT_DECIDER_THRESHOLD } from "../dist/src/agent/decider.js";
 
@@ -31,16 +33,7 @@ const directory = configDirectory(),
 const properties = configSchema.properties;
 const defaults = {
 	timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
-	reasoning_effort: "off",
-	cache_retention: "short",
-	context_window: 65536,
-	compaction_threshold: 32768,
-	compaction_keep_recent: 20000,
-	cooldown_ms: 2000,
-	provider_timeout_ms: 300000,
-	provider_retries: 2,
-	raw_update_retention_days: 30,
-	message_event_retention_days: 365,
+	...CONFIG_DEFAULTS,
 };
 const labels = {
 	timezone: "时区（IANA，例如 Asia/Singapore 或 UTC）",
@@ -251,6 +244,8 @@ async function main() {
 				},
 			});
 		}
+		category = "model_refresh_failed";
+		await refreshCatalog(runtime, AbortSignal.any([cancelled.signal, AbortSignal.timeout(15000)]), [id]);
 		configuredProviders.add(id);
 	}
 	async function model(selection, fallback) {
@@ -335,7 +330,7 @@ async function main() {
 		selection.reasoning_effort = await choose(
 			"思考强度",
 			getSupportedThinkingLevels(runtime.getModel(id, selection.model)),
-			selection.reasoning_effort ?? "off",
+			selection.reasoning_effort ?? defaults.reasoning_effort,
 		);
 	}
 	await model(config, pi);
@@ -364,10 +359,7 @@ async function main() {
 	else if (persona !== "保留") {
 		const text =
 			persona === "输入文字"
-				? ((await ask("角色文字（用 \\n 换行）", "", { type: "string", minLength: 1 })) + "\n").replaceAll(
-						"\\n",
-						"\n",
-					)
+				? ((await ask("角色文字（用 \\n 换行）", "", { type: "string", minLength: 1 })) + "\n").replaceAll("\\n", "\n")
 				: readFileSync(
 						new URL("../personas/template." + (persona === "中文模板" ? "zh" : "en") + ".md", import.meta.url),
 						"utf8",
@@ -410,11 +402,7 @@ async function main() {
 	print("没被点名的消息：配置 Pi classifier 判断模型时由它决定是否接话，否则每条人类消息都接。");
 	if (await yes("使用 Pi classifier 接话判断模型？", Boolean(config.decider))) {
 		const decider = config.decider ?? { model: DEFAULT_DECIDER_MODEL };
-		decider.model = await ask(
-			"判断模型（provider/model）",
-			decider.model,
-			properties.decider.properties.model,
-		);
+		decider.model = await ask("判断模型（provider/model）", decider.model, properties.decider.properties.model);
 		const providerId = decider.model.slice(0, decider.model.indexOf("/"));
 		await authenticate(providerId, runtime.getProvider(providerId));
 		decider.threshold = await ask(
@@ -486,6 +474,16 @@ async function main() {
 		Object.keys(defaults).filter((key) => key !== "reasoning_effort"),
 	);
 
+	if (await yes("单独指定压缩模型？", Boolean(config.compaction_model))) {
+		config.compaction_model = await ask(
+			"压缩模型（provider/model）",
+			config.compaction_model ?? config.provider + "/" + config.model,
+			properties.compaction_model,
+		);
+		const id = config.compaction_model.split("/")[0];
+		await authenticate(id, runtime.getProvider(id));
+	} else delete config.compaction_model;
+
 	step(7, "审阅和保存");
 	category = "invalid_configuration";
 	print("最终配置（密钥不显示）：\nexport default " + render(config) + ";");
@@ -536,7 +534,11 @@ try {
 	if (cancelled.signal.aborted) category = "cancelled";
 	else if (typeof error?.category === "string") category = error.category;
 	process.stderr.write(
-		"配置失败 [" + category + "]（步骤 " + stage + "/7）。请修正该步骤后重新运行配置或安装命令；凭据内容不会写入诊断。\n",
+		"配置失败 [" +
+			category +
+			"]（步骤 " +
+			stage +
+			"/7）。请修正该步骤后重新运行配置或安装命令；凭据内容不会写入诊断。\n",
 	);
 	process.exitCode = 1;
 } finally {
