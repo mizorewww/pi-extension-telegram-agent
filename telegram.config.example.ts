@@ -1,8 +1,8 @@
 // /etc/pi-telegram-agent/telegram.config.ts (or TG_CONFIG_DIR). Secrets live beside it in .env (`key: value`);
-// all LLM and classifier credentials live in Pi's auth store. Restart the daemon to apply changes;
+// all LLM, classifier, and embedding credentials live in Pi's auth store. Restart the daemon to apply changes;
 // the admin group command `/model` writes back into this file. Unknown or misspelled
 // fields are rejected at startup.
-// Relative persona paths are relative to this configuration directory.
+// Relative persona and workflow paths are relative to this configuration directory.
 // No imports from the installed program are needed; startup validates every field.
 export default {
 	// ===== Required =====
@@ -24,6 +24,14 @@ export default {
 	// Classifiers with image input (e.g. openrouter/google/gemini-decision-1) also inspect recent media.
 	// examples_path is an optional markdown file of labelled examples (kept out of git; see README).
 	// decider: { model: "openrouter/google/gemini-decision-1", threshold: 0.18 },
+
+	// ===== Semantic archive recall (needs tools.codemode and Pi auth for the provider) =====
+	// Any OpenAI-compatible /embeddings model served by a configured Pi provider.
+	// semantic: {
+	// 	model: "openrouter/qwen/qwen3-embedding-8b",
+	// 	dimensions: 768,
+	// 	query_prefix: "Instruct: Given a description of something said in a group chat, retrieve the chat snippets where it was discussed\nQuery:",
+	// },
 
 	// ===== Models (omit provider/model to inherit Pi's /login + /model defaults) =====
 
@@ -56,14 +64,19 @@ export default {
 	// ===== Work box for tools.sandbox (host setup: README.md) =====
 	// sandbox: { name: "tg-box", image: "tg-box:5", docker_host: "unix:///run/tgbox/docker.sock", memory: "1g", cpus: 2, pids: 256, network: true },
 
-	// ===== Media: how images reach a model =====
+	// Each workflow directory contains AGENTS.md instructions for a native Pi child conversation.
+	// tasks: { workflows: { search: "~/pi-tasks/search" }, max_running: 2, timeout_minutes: 45 },
+
+	// ===== Media: how images and videos reach a model =====
 	// "off" (default): media are text placeholders such as [photo].
-	// "hybrid" (recommended): direct photos and replied images are sent to the chat model (which must
-	//   accept image input). With tools.sandbox the bot can also download media into /work via tg_download
-	//   and inspect files with Pi's read tool.
+	// "hybrid" (recommended): the chat model, which must accept image input, describes each new
+	//   image / video once as text. With tools.sandbox the bot can look closer itself: tg_download puts
+	//   the file in /work and Pi's read shows it the image.
+	// Voice, audio, files and TGS animated stickers stay placeholders. Videos need ffmpeg.
 	media: {
 		mode: "off",
-		max_per_turn: 2, // direct photos and replied images passed per turn (default 2)
+		max_per_turn: 2, // new media described per turn (default 2)
+		concurrency: 2, // parallel vision calls or downloads / frame extractions
 	},
 
 	// ===== Retention in days =====
@@ -80,5 +93,6 @@ export default {
 		search: false, // needs tiny_fish_api_key in .env
 		codemode: false, // Pi-native JavaScript scripts that can call the other tools; off by default
 		sandbox: false, // native Pi file/shell tools in a Linux work box (needs sandbox section)
+		tasks: false, // native Pi background tasks using the work box (needs sandbox and tasks)
 	},
 };
