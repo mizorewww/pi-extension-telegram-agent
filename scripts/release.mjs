@@ -42,7 +42,7 @@ import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import { Harness, createRegistry } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import { DEFAULT_IMAGE_LIMITS } from "@earendil-works/pi-durable/tools";
 import { packagedDaemon } from "@earendil-works/pi-env";
 globalThis.fetch = async () => { throw new Error("Release smoke must stay offline"); };
@@ -50,7 +50,7 @@ await import("./dist/src/agent/runtime.js");
 const sandbox = new CodemodeSandbox({ timeoutMs: 10000 });
 try { const result = await sandbox.execute("return 6 * 7"); assert.equal(result.ok, true); assert.equal(result.value, 42); }
 finally { await sandbox.close(); }
-const images = await createNodePhotonImages({ idleMs: 1 });
+const images = await createNodePiImages({ idleMs: 1 });
 const png = new Uint8Array(Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==", "base64"));
 assert.ok(await images.prepare(png, "image/png", DEFAULT_IMAGE_LIMITS));
 const harness = await Harness.open(await openNodeSqliteStorage(":memory:"), { models: createModels(), registry: createRegistry() }, BACKGROUND_CONTEXT);
@@ -60,7 +60,7 @@ assert.equal(execFileSync(daemon, ["--version"], { encoding: "utf8" }).trim(), "
 const { copyFileSync,chmodSync } = await import("node:fs");
 copyFileSync(daemon, "deploy/box/pi-env");
 chmodSync("deploy/box/pi-env",0o755);
-console.log("PASS: packaged runtime, QuickJS worker/WASM, Photon worker/WASM, SQLite and pi-env");
+console.log("PASS: packaged runtime, QuickJS worker/WASM, Pi Images worker/WASM, SQLite and pi-env");
 `);
 	try {
 		execFileSync(process.execPath, [probe], { cwd: stage, stdio: "inherit", timeout: 30_000 });

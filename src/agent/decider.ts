@@ -74,11 +74,7 @@ export function createDecider(
 				for (const item of media) {
 					const label = MEDIA_LABEL[item.kind] ?? `${item.kind} 截帧`;
 					for (const [index, image] of item.images.entries()) {
-						images.push({
-							type: "image",
-							mimeType: image.mimeType,
-							data: Buffer.from(image.bytes).toString("base64"),
-						});
+						images.push(image.image);
 						mediaLabels.push(
 							item.images.length > 1 ? `#${item.messageId} 的${label} (${index + 1})` : `#${item.messageId} 的${label}`,
 						);

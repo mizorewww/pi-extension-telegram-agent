@@ -1,6 +1,6 @@
 // Telegram downloads and video sampling are local policy; Pi prepares native image blocks.
 import type { Database } from "../db/db.ts";
-import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import {
 	dedupeInFlight,
 	ensureLocalMedia,
@@ -12,10 +12,8 @@ import {
 import { extractVideoFrames, type VideoFrameOutcome } from "./video-frames.ts";
 
 export const MEDIA_IMAGE_RESIZE = { maxWidth: 1024, maxHeight: 1024, maxBytes: 200_000 } as const;
-export type PreparedImageMime = string;
 export interface PreparedImage {
-	bytes: Uint8Array;
-	mimeType: PreparedImageMime;
+	image: import("@earendil-works/pi-ai").ImageContent;
 	position?: number;
 }
 export type PrepareMediaImagesFailure = LocalMediaFailure | VideoFrameOutcome | "conversion_failed";
@@ -27,7 +25,7 @@ export interface PrepareMediaImagesOptions {
 	videoTranscoder: boolean;
 	signal?: AbortSignal;
 }
-const processor = createNodePhotonImages();
+const processor = createNodePiImages();
 const inFlight = new Map<string, Promise<PrepareMediaImagesResult>>();
 
 export function prepareMediaImages(
@@ -45,7 +43,7 @@ export function prepareMediaImages(
 		if (video && !options.videoTranscoder) return { ok: false, outcome: "video_transcoder_unavailable" };
 		const local = await ensureLocalMedia(db, api, fileUniqueId, options);
 		if (!local.ok) return local;
-		let sources: PreparedImage[] = [local];
+		let sources: { bytes: Uint8Array; mimeType: string; position?: number }[] = [local];
 		if (video) {
 			const frames = await extractVideoFrames(local);
 			if (!frames.ok) return frames;
@@ -59,7 +57,7 @@ export function prepareMediaImages(
 				.prepare(Uint8Array.from(source.bytes), source.mimeType, MEDIA_IMAGE_RESIZE)
 				.catch(() => undefined);
 			if (!image) return { ok: false, outcome: "conversion_failed" };
-			images.push({ bytes: Buffer.from(image.data, "base64"), mimeType: image.mimeType, position: source.position });
+			images.push({ image: { type: "image", data: image.data, mimeType: image.mimeType }, position: source.position });
 		}
 		return { ok: true, kind: video ? "video" : "static", images };
 	});

@@ -3,7 +3,7 @@ import type { Database } from "../db/db.ts";
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/tools";
-import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
+import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
 import {
 	defineDoc,
 	defineExtension,
@@ -213,7 +213,7 @@ export async function buildBotRuntimeTools(
 			}),
 		);
 	const extensions: Extension[] = [];
-	if (host.box) extensions.push(createCodingTools({ images: await createNodePhotonImages() }));
+	if (host.box) extensions.push(createCodingTools({ images: await createNodePiImages() }));
 	if (host.bot.tools.codemode) extensions.push(telegramCodemode());
 	const childTools = ["search", "tg_messages", "tg_download", "read", "write", "edit", "bash", "codemode"].filter(
 		(name) =>

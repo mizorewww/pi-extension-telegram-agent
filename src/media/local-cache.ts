@@ -32,7 +32,7 @@ export type LocalMediaFailure =
 	| "empty_file"
 	| "download_oversize";
 export type LocalMediaResult =
-	| { ok: true; bytes: Uint8Array; mimeType: SourceMediaMime; sourceExtension: string; sourcePath: string | null }
+	| { ok: true; bytes: Uint8Array; mimeType: SourceMediaMime; sourcePath: string | null }
 	| { ok: false; outcome: LocalMediaFailure };
 export interface EnsureLocalMediaOptions {
 	cacheDir: string;
@@ -122,7 +122,7 @@ export function ensureLocalMedia(
 						ok: true,
 						bytes: readFileSync(cached),
 						mimeType: sourceMediaMimeForPath(cached)!,
-						sourceExtension: extname(cached).slice(1),
+
 						sourcePath: cached,
 					};
 			} catch {
@@ -158,6 +158,6 @@ export function ensureLocalMedia(
 			if (sourcePath) rmSync(sourcePath, { force: true });
 			sourcePath = null;
 		}
-		return { ok: true, bytes, mimeType, sourceExtension, sourcePath };
+		return { ok: true, bytes, mimeType, sourcePath };
 	});
 }

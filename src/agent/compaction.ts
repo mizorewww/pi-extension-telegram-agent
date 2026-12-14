@@ -5,7 +5,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { contentText, type Message, type Model, type Api } from "@earendil-works/pi-ai";
 import type { CompactionHooks, HookApi } from "@earendil-works/pi-durable";
 
-const TOOL_RESULT_MAX_CHARS = 2000;
+import { serializeConversation } from "@earendil-works/pi-coding-agent";
 
 const SYSTEM_PROMPT = `你是群聊 bot「{name}」的上下文整理助手。把较早的群聊记录整理成记忆摘要，供 {name} 之后接着聊。
 - 只记录真实发生过的内容，不编造；玩笑、反串和角色扮演标明是玩笑。
@@ -29,33 +29,15 @@ const SUMMARY_PROMPT = `把上面的聊天记录整理成以下四节：
 
 /** Pi's transcript shape: the summarizer reads plain text instead of continuing the conversation. */
 function transcript(messages: readonly Message[]): string {
-	const parts: string[] = [];
-	for (const message of messages) {
-		if (message.role === "user") {
-			const text = contentText(message.content);
-			if (text) parts.push(`[User]: ${text}`);
-		} else if (message.role === "assistant") {
-			const text = message.content.flatMap((block) => (block.type === "text" ? [block.text] : []));
-			const calls = message.content.flatMap((block) =>
-				block.type === "toolCall"
-					? [
-							`${block.name}(${Object.entries(block.arguments)
-								.map(([key, value]) => `${key}=${JSON.stringify(value)}`)
-								.join(", ")})`,
-						]
-					: [],
-			);
-			if (text.length > 0) parts.push(`[Assistant]: ${text.join("\n")}`);
-			if (calls.length > 0) parts.push(`[Assistant tool calls]: ${calls.join("; ")}`);
-		} else if (message.role === "toolResult") {
-			const text = contentText(message.content);
-			if (text)
-				parts.push(
-					`[Tool result]: ${text.length > TOOL_RESULT_MAX_CHARS ? `${text.slice(0, TOOL_RESULT_MAX_CHARS)}\n\n[... ${text.length - TOOL_RESULT_MAX_CHARS} more characters truncated]` : text}`,
-				);
-		}
-	}
-	return parts.join("\n\n");
+	// Preserve line breaks between independent Telegram blocks.
+	return serializeConversation(
+		messages.map(
+			(m): Message =>
+				(m.role === "user" || m.role === "toolResult") && Array.isArray(m.content) && m.content.length > 1
+					? { ...m, content: [{ type: "text", text: contentText(m.content) }] }
+					: m,
+		),
+	);
 }
 
 /**

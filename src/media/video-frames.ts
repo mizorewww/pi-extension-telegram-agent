@@ -16,9 +16,7 @@ export interface VideoFrame {
 	mimeType: "image/jpeg";
 	position: number;
 }
-export type VideoFrameResult =
-	| { ok: true; durationSeconds: number; frames: VideoFrame[] }
-	| { ok: false; outcome: VideoFrameOutcome };
+export type VideoFrameResult = { ok: true; frames: VideoFrame[] } | { ok: false; outcome: VideoFrameOutcome };
 export interface VideoFrameInput {
 	sourcePath: string | null;
 	bytes: Uint8Array;
@@ -111,7 +109,7 @@ export async function extractVideoFrames(input: VideoFrameInput): Promise<VideoF
 				return { ok: false, outcome: "video_frame_extraction_failed" };
 			}
 		}
-		return { ok: true, durationSeconds, frames };
+		return { ok: true, frames };
 	} finally {
 		rmSync(directory, { recursive: true, force: true });
 	}

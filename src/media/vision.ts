@@ -72,7 +72,7 @@ export function createPiVisionExecutor(
 						type: "text",
 						text: `Frame ${index + 1}/${input.images.length} · ${Math.round((image.position ?? 0) * 100)}%`,
 					});
-				content.push({ type: "image", data: Buffer.from(image.bytes).toString("base64"), mimeType: image.mimeType });
+				content.push(image.image);
 			}
 			const signal = AbortSignal.timeout(VISION_TIMEOUT_MS);
 			try {
@@ -127,6 +127,7 @@ export function ensureVision(
 				: "photo";
 		const run = async () => {
 			const prepared = await prepareMediaImages(db, api, fileUniqueId, options);
+			const model = executor.model();
 			const result = prepared.ok
 				? await executor.describe({
 						kind,
@@ -140,7 +141,7 @@ export function ensureVision(
 			if (result.text || result.outcome === "unsupported_format") {
 				db.prepare("UPDATE media SET vision = ? WHERE file_unique_id = ?").run(
 					JSON.stringify({
-						model: executor.model(),
+						model,
 						kind,
 						text: result.text,
 						outcome: result.outcome,
