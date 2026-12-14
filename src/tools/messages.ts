@@ -160,11 +160,12 @@ function filters(chatId: number, query: MessageQuery): Filters {
 }
 
 const SELECT_ROWS = `SELECT m.message_id, m.date, m.edit_date, m.sender_id, m.display_name, m.username, a.alias, m.is_bot,
-	        m.text, m.caption, m.reply_to_message_id, m.quote, m.forward_origin,
+	        m.text, m.caption, m.reply_to_message_id, CASE WHEN parent.message_id IS NULL THEN m.quote END AS quote, m.forward_origin,
 	        json_extract(m.media, '$.kind') AS media_kind, json_extract(m.media, '$.file_name') AS media_file_name,
 	        json_extract(m.media, '$.file_size') AS media_file_size, md.vision
 	 FROM messages m`;
 const JOIN_ROW_DETAILS = `LEFT JOIN telegram_control_messages c ON c.chat_id = m.chat_id AND c.message_id = m.message_id
+	 LEFT JOIN telegram_control_messages parent ON parent.chat_id = m.chat_id AND parent.message_id = m.reply_to_message_id
 	 LEFT JOIN aliases a ON a.chat_id = m.chat_id AND a.user_id = m.sender_id
 	 LEFT JOIN media md ON m.media IS NOT NULL
 	      AND md.file_unique_id = CAST(json_extract(m.media, '$.file_unique_id') AS TEXT)`;

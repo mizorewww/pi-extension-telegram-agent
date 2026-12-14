@@ -2,7 +2,6 @@ import type { ManualCompactResult } from "../agent/runtime.ts";
 import { extractUpdateMessage } from "./normalize.ts";
 
 const MAX_REPLY_CHARS = 3500;
-const MAX_LABEL_CHARS = 64;
 
 export interface ControlSender {
 	id: number | null;
@@ -166,11 +165,6 @@ export function compactFailureText(code: Exclude<ManualCompactResult, { ok: true
 		case "failed":
 			return "compact 失败（详情仅保留在本机日志）";
 	}
-}
-
-export function bounded(value: string): string {
-	const clean = value.replace(/[\r\n\t]+/g, " ");
-	return clean.length <= MAX_LABEL_CHARS ? clean : `${clean.slice(0, MAX_LABEL_CHARS - 1)}…`;
 }
 
 export function boundedReply(value: string): string {

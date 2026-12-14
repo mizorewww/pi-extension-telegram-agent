@@ -15,24 +15,6 @@ export function boundedText(text: string, limit: number): string {
 }
 const bounded = boundedText;
 
-const TASK_PHASE_LABEL: Record<NonNullable<NotePayload["phase"]>, string> = {
-	progress: "进展",
-	need_input: "需要输入",
-	done: "完成",
-	failed: "失败",
-	cancelled: "已取消",
-	interrupted: "中断",
-};
-
-/** `[task t3 完成 ↪ #18452] text（文件：/work/...）` or `[系统] text`. */
-export function renderNote(messageId: number, note: NotePayload): string {
-	const files = note.files?.length ? `（文件：${note.files.join("、")}）` : "";
-	if (note.source === "system") return `[系统] ${note.text}${files}`;
-	const label = TASK_PHASE_LABEL[note.phase ?? "progress"];
-	const origin = messageId > 0 && note.phase !== "progress" ? ` ↪ #${messageId}` : "";
-	return `[${note.source} ${note.task_id} ${label}${origin}] ${note.text}${files}`;
-}
-
 export interface MessageRow {
 	chat_id: number;
 	message_id: number;
@@ -141,6 +123,13 @@ export function replySnapshot(db: Database, row: MessageRow): ReplySnapshot | nu
 /** `visible`: ids already rendered earlier in the same batch; their replies omit the parent body. */
 function renderReply(db: Database, m: MessageRow, visible: ReadonlySet<number>, limit = Infinity): string {
 	const anchor = m.reply_to_message_id == null ? "" : ` ↪ #${m.reply_to_message_id}`;
+	if (
+		m.reply_to_message_id != null &&
+		db
+			.prepare("SELECT 1 FROM telegram_control_messages WHERE chat_id = ? AND message_id = ?")
+			.get(m.chat_id, m.reply_to_message_id)
+	)
+		return anchor;
 	let line = anchor;
 	if (m.reply_to_message_id != null) {
 		if (!visible.has(m.reply_to_message_id)) {
@@ -204,7 +193,7 @@ export function serializeMessageSegments(
 		if (event.kind === "note") {
 			segments.push({
 				event,
-				text: bounded(renderNote(event.messageId, event.payload as NotePayload), maxMessageChars),
+				text: bounded("[系统] " + (event.payload as NotePayload).text, maxMessageChars),
 			});
 			continue;
 		}

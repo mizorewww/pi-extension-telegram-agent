@@ -4,16 +4,9 @@ import type { Database } from "./db.ts";
 
 export type MessageEventKind = "message" | "edit" | "metadata" | "media_update" | "note";
 
-/**
- * A non-Telegram input for one bot: a task update or a system notice. `message_id` of the event
- * is the message it concerns (a task's origin), or 0.
- */
 export interface NotePayload {
-	source: "task" | "job" | "system";
-	task_id?: string;
-	phase?: "progress" | "need_input" | "done" | "failed" | "cancelled" | "interrupted";
+	source: "system";
 	text: string;
-	files?: string[];
 }
 
 export interface MediaUpdatePayload {
@@ -71,7 +64,7 @@ export function listRecentMessageEvents(
 	if (throughSeq <= afterSeq || limit <= 0) return [];
 	const rows = db
 		.prepare(`${EVENT_SELECT}
-			WHERE chat_id = ? AND ingest_seq > ? AND ingest_seq <= ?
+			WHERE chat_id = ? AND ingest_seq > ? AND ingest_seq <= ? AND NOT EXISTS (SELECT 1 FROM telegram_control_messages c WHERE c.chat_id = e.chat_id AND c.message_id = e.message_id)
 			ORDER BY ingest_seq DESC
 			LIMIT ?`)
 		.all(chatId, afterSeq, throughSeq, limit) as unknown as MessageEventDbRow[];

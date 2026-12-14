@@ -11,7 +11,7 @@ import {
 } from "../agent/model-runtime.ts";
 import { MessageRouter } from "../agent/router.ts";
 import { BotRuntime } from "../agent/runtime.ts";
-import type { MessageRow } from "../agent/serialize.ts";
+import { groupMessage } from "../db/message-events.ts";
 import { loadConfig } from "../config.ts";
 import { getDaemonState, openDb, setDaemonState } from "../db/db.ts";
 import { applyRetention } from "../db/retention.ts";
@@ -178,9 +178,7 @@ const onMessage = async (result: IngestResult, update: unknown) => {
 		message_id: result.messageId,
 	});
 	if (result.chatId == null || result.messageId == null) return;
-	const row = db
-		.prepare("SELECT * FROM messages WHERE chat_id = ? AND message_id = ?")
-		.get(result.chatId, result.messageId) as unknown as MessageRow | null;
+	const row = groupMessage(db, result.chatId, result.messageId);
 	if (!row) return;
 	const command = parseTelegramControlCommand(update, me.username);
 	if (command) await telegramControlCoordinator.dispatch(command);

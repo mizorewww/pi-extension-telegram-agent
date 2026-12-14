@@ -426,7 +426,7 @@ export class BotRuntime {
 		const high = messageEventHighWater(this.db, this.config.groupChatId);
 		const events = (from: number, through: number, limit: number) =>
 			listRecentMessageEvents(this.db, this.config.groupChatId, from, through, limit).filter(
-				(event) => event.kind === "message" && !this.isControl(event.messageId),
+				(event) => event.kind === "message",
 			);
 		// The newest lines matter most, so an oversized slice keeps its tail.
 		const render = (list: MessageEvent[]) =>
@@ -493,9 +493,7 @@ export class BotRuntime {
 			const accepted = live.run ? "coalesced" : "started";
 			if (await tx.submissionByRequest(this.conversation.id, requestId)) return accepted;
 			const high = messageEventHighWater(this.db, this.config.groupChatId);
-			const events = listRecentMessageEvents(this.db, this.config.groupChatId, state.admittedSeq, high, 256).filter(
-				(event) => !this.isControl(event.messageId),
-			);
+			const events = listRecentMessageEvents(this.db, this.config.groupChatId, state.admittedSeq, high, 256);
 			const row = groupMessage(this.db, this.config.groupChatId, trigger.messageId);
 			if (!row) return "skipped_stopping";
 			const current: MessageEvent = {
@@ -564,12 +562,6 @@ export class BotRuntime {
 		if ((result === "started" || result === "coalesced") && (this.ambientPending?.messageId ?? 0) <= trigger.messageId)
 			this.ambientPending = null;
 		return result;
-	}
-
-	private isControl(id: number): boolean {
-		return !!this.db
-			.prepare("SELECT 1 FROM telegram_control_messages WHERE chat_id = ? AND message_id = ?")
-			.get(this.config.groupChatId, id);
 	}
 
 	private async prepareVision(): Promise<void> {

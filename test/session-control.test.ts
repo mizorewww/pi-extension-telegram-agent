@@ -11,12 +11,14 @@ import { addCron, describeCrons, parseSchedule, removeCron, tickCrons } from "..
 import { truncateWellFormed } from "../src/tools/semantic.ts";
 import { openDb } from "../src/db/db.ts";
 import {
-	consumedControlMessageIds,
 	parseTelegramControlCommand,
 	parseTelegramControlCallback,
 	TelegramControlCommandService,
 } from "../src/telegram/control-command.ts";
 
+import { groupMessage, listRecentMessageEvents } from "../src/db/message-events.ts";
+import { serializeMessageEvents } from "../src/agent/serialize.ts";
+import { queryMessages } from "../src/tools/messages.ts";
 const CHAT = -1001234567890;
 const roots: string[] = [];
 afterEach(() => {
@@ -137,7 +139,29 @@ test("mutating control commands require a human admin and never reach the provid
 		assert.match((await service.handle(command(9, { id: 42 }, "/task cancel j3"))).text!, /已取消 j3/);
 		assert.deepEqual(cancelled, ["t1", "c2", "j3"]);
 		// Every command message is excluded from provider context, whatever its outcome.
-		assert.deepEqual(consumedControlMessageIds(db, CHAT), new Set([1, 2, 3, 4, 5, 6, 8, 9]));
+		assert.deepEqual(
+			new Set(
+				db
+					.prepare("SELECT message_id FROM telegram_control_messages WHERE chat_id=?")
+					.all(CHAT)
+					.map((row) => row.message_id),
+			),
+			new Set([1, 2, 3, 4, 5, 6, 8, 9]),
+		);
+		db.prepare("INSERT INTO messages (chat_id,message_id,date,is_bot,text) VALUES (?,3,1,0,'private')").run(CHAT);
+		db.prepare("UPDATE messages SET text='private @bot',edit_date=2 WHERE chat_id=? AND message_id=3").run(CHAT);
+		assert.equal(groupMessage(db, CHAT, 3), null);
+		db.prepare(
+			`INSERT INTO messages (chat_id,message_id,date,is_bot,text,reply_to_message_id,quote,reply_snapshot) VALUES (?,10,3,0,'visible',3,'{"text":"private quote"}','{"text":"private snapshot"}')`,
+		).run(CHAT);
+		const rendered = serializeMessageEvents(db, listRecentMessageEvents(db, CHAT, 0, 100, 10));
+		assert.match(rendered, /visible/);
+		assert.doesNotMatch(rendered, /private/);
+		const { rows } = queryMessages(db, CHAT, {});
+		assert.deepEqual(
+			rows.map((row) => [row.id, row.reply_to, row.quote]),
+			[[10, 3, null]],
+		);
 		// A command addressed to another bot is not ours to answer.
 		assert.equal(
 			parseTelegramControlCommand(

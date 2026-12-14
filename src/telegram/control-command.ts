@@ -243,14 +243,6 @@ export class TelegramControlCommandService {
 	}
 }
 
-/** IDs marked here stay out of provider suffixes across every context generation. */
-export function consumedControlMessageIds(db: Database, chatId: number): Set<number> {
-	const rows = db.prepare("SELECT message_id FROM telegram_control_messages WHERE chat_id = ?").all(chatId) as {
-		message_id: number;
-	}[];
-	return new Set(rows.map((row) => row.message_id));
-}
-
 export class TelegramControlCoordinator {
 	private readonly pending = new Set<Promise<unknown>>();
 
