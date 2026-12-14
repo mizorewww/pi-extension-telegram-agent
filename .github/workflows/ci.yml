@@ -26,7 +26,8 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
       - name: Run offline test suite
-        run: npm test
+        run: |
+          sudo unshare --net bash -ec 'ip link set lo up; exec runuser -u "$1" -- env PATH="$2" npm test' bash "$USER" "$PATH"
       - name: Type-check
         run: npm run check
       - name: Lint and format check

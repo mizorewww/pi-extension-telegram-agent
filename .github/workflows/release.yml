@@ -39,7 +39,8 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
       - name: Run offline tests
-        run: npm test
+        run: |
+          sudo unshare --net bash -ec 'ip link set lo up; exec runuser -u "$1" -- env PATH="$2" npm test' bash "$USER" "$PATH"
       - name: Type-check and lint
         run: npm run check && npm run lint
       - name: Package and verify Linux artifact
