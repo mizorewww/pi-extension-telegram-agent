@@ -1,5 +1,6 @@
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Update } from "grammy/types";
 import type { BotRuntime } from "../agent/runtime.ts";
 import type { BotConfig } from "../config.ts";
 import { type Database, transaction } from "../db/db.ts";
@@ -30,79 +31,61 @@ export type ControlRuntime = Pick<
 	| "cancelTaskForControl"
 > & { catalog: { getAvailableSnapshot(): readonly Model<Api>[] } };
 
-function asRecord(value: unknown): Record<string, unknown> | null {
-	return value && typeof value === "object" ? (value as Record<string, unknown>) : null;
-}
+const SIMPLE: Record<string, string> = {
+	"/help": "help",
+	"/status": "status",
+	"/model": "model",
+	"/new": "new",
+	"/compact": "compact",
+};
+const HELP =
+	"Telegram Agent 控制\n/help 帮助\n/status 状态\n/task 任务\n/task cancel <id> 取消任务（管理员）\n/model 模型（管理员）\n/new 新会话（管理员）\n/compact 压缩（管理员）\n/box reset 清空工作区（管理员）";
+const MENU_SQL =
+	"SELECT 1 FROM telegram_control_messages c JOIN messages m USING (chat_id, message_id) WHERE c.chat_id=? AND c.message_id=? AND m.is_bot=1";
+const REFRESH_TIMEOUT_MS = 20_000;
 
 export function parseTelegramControlCommand(update: unknown, botUsername: string): TelegramControlCommand | null {
-	const m = asRecord(asRecord(update)?.message);
-	const entities = Array.isArray(m?.entities) ? m.entities : null;
-	const ent = entities?.find((e) => {
-		const rec = asRecord(e);
-		return rec?.type === "bot_command" && rec.offset === 0 && typeof rec.length === "number" && rec.length > 0;
-	});
-	const entRec = asRecord(ent);
-	const chat = asRecord(m?.chat);
-	const from = asRecord(m?.from);
-	if (
-		!entRec ||
-		typeof entRec.length !== "number" ||
-		typeof m?.text !== "string" ||
-		typeof m.message_id !== "number" ||
-		typeof chat?.id !== "number" ||
-		typeof from?.id !== "number"
-	)
-		return null;
-	const rawCmd = m.text.slice(0, entRec.length).toLowerCase();
-	const at = rawCmd.indexOf("@");
-	const cmd = at === -1 ? rawCmd : rawCmd.slice(0, at);
-	const mention = at === -1 ? undefined : rawCmd.slice(at + 1);
+	const m = (update as Partial<Update> | null)?.message;
+	const ent = m?.entities?.find((e) => e.type === "bot_command" && e.offset === 0 && e.length > 0);
+	if (!m || !ent || typeof m.text !== "string" || typeof m.message_id !== "number") return null;
+	if (typeof m.chat?.id !== "number" || typeof m.from?.id !== "number") return null;
+	const raw = m.text.slice(0, ent.length).toLowerCase();
+	const at = raw.indexOf("@");
+	const [cmd, mention] = at < 0 ? [raw] : [raw.slice(0, at), raw.slice(at + 1)];
 	if (mention !== undefined && mention !== botUsername.toLowerCase()) return null;
-	const rest = m.text.slice(entRec.length).trim();
-	const simple: Record<string, string> = {
-		"/help": "help",
-		"/status": "status",
-		"/model": "model",
-		"/new": "new",
-		"/compact": "compact",
-	};
-	let action: TelegramControlAction | null = null;
-	if (Object.hasOwn(simple, cmd)) {
-		action = rest ? { kind: "usage" } : { kind: simple[cmd] };
-	} else if (cmd === "/task") {
-		const cancel = rest.match(/^cancel\s+(\S+)$/i);
-		action = !rest ? { kind: "task" } : cancel ? { kind: "task_cancel", data: cancel[1] } : { kind: "usage" };
-	} else if (cmd === "/box") {
-		action = /^reset$/i.test(rest) ? { kind: "box_reset" } : { kind: "usage" };
-	}
+	const rest = m.text.slice(ent.length).trim();
+	const cancel = cmd === "/task" ? /^cancel\s+(\S+)$/i.exec(rest) : null;
+	const action: TelegramControlAction | null = Object.hasOwn(SIMPLE, cmd)
+		? { kind: rest ? "usage" : SIMPLE[cmd] }
+		: cmd === "/task"
+			? !rest
+				? { kind: "task" }
+				: cancel
+					? { kind: "task_cancel", data: cancel[1] }
+					: { kind: "usage" }
+			: cmd === "/box"
+				? { kind: /^reset$/i.test(rest) ? "box_reset" : "usage" }
+				: null;
 	if (!action) return null;
-	const sender = { id: from.id, isBot: Boolean(from.is_bot), hasSenderChat: Boolean(m.sender_chat) };
-	return { chatId: chat.id, messageId: m.message_id, sender, action };
+	const sender = { id: m.from.id, isBot: Boolean(m.from.is_bot), hasSenderChat: Boolean(m.sender_chat) };
+	return { chatId: m.chat.id, messageId: m.message_id, sender, action };
 }
 
 export function parseTelegramControlCallback(update: unknown, groupChatId: number): TelegramControlCommand | null {
-	const cq = asRecord(asRecord(update)?.callback_query);
-	const msg = asRecord(cq?.message);
-	const cqFrom = asRecord(cq?.from);
-	const msgChat = asRecord(msg?.chat);
-	const msgFrom = asRecord(msg?.from);
-	if (!cq?.id || typeof cqFrom?.id !== "number" || msgChat?.id !== groupChatId || typeof msg?.message_id !== "number")
-		return null;
-	if (!msgFrom?.is_bot || typeof cq.data !== "string" || !cq.data.startsWith("model:")) return null;
-	const sender = { id: cqFrom.id, isBot: Boolean(cqFrom.is_bot), hasSenderChat: false };
+	const cq = (update as Partial<Update> | null)?.callback_query;
+	const msg = cq?.message;
+	if (!cq?.id || !msg || typeof cq.from?.id !== "number" || msg.chat?.id !== groupChatId) return null;
+	if (typeof msg.message_id !== "number" || !("from" in msg && msg.from?.is_bot)) return null;
+	if (typeof cq.data !== "string" || !cq.data.startsWith("model:")) return null;
+	const sender = { id: cq.from.id, isBot: Boolean(cq.from.is_bot), hasSenderChat: false };
 	return {
-		chatId: msgChat.id,
+		chatId: msg.chat.id,
 		messageId: msg.message_id,
 		callbackQueryId: String(cq.id),
 		sender,
 		action: { kind: "model", data: cq.data },
 	};
 }
-
-const HELP =
-	"Telegram Agent 控制\n/help 帮助\n/status 状态\n/task 任务\n/task cancel <id> 取消任务（管理员）\n/model 模型（管理员）\n/new 新会话（管理员）\n/compact 压缩（管理员）\n/box reset 清空工作区（管理员）";
-const MENU_SQL =
-	"SELECT 1 FROM telegram_control_messages c JOIN messages m USING (chat_id, message_id) WHERE c.chat_id=? AND c.message_id=? AND m.is_bot=1";
 
 export class TelegramControlCommandService {
 	private readonly admins: Set<number>;
@@ -151,22 +134,17 @@ export class TelegramControlCommandService {
 				? { text: view.text, replyMarkup: view.replyMarkup }
 				: { text: null, callbackNotice: "菜单已失效，请重新发送 /model。" };
 		}
-		switch (cmd.action.kind) {
-			case "help":
-			case "usage":
-				return { text: HELP };
-			case "status": {
-				const s = await this.runtime.controlSnapshot();
-				const u = [...Object.values(s.usage.models), ...Object.values(s.usage.tools)];
-				const tok = u.reduce((n, x) => n + x.totalTokens, 0);
-				const cost = u.reduce((n, x) => n + x.cost.total, 0);
-				const head = `${this.bot.name}\n状态：${s.state} · epoch=${s.epoch}`;
-				const model = `模型：${s.provider}/${s.model}（${this.bot.reasoningEffort}）`;
-				return { text: `${head}\n${model}\n用量：${tok} tokens · $${cost.toFixed(4)}` };
-			}
-			case "task":
-				return { text: (await this.runtime.taskStatusForControl()) ?? "暂无任务。" };
+		if (cmd.action.kind === "help" || cmd.action.kind === "usage") return { text: HELP };
+		if (cmd.action.kind === "status") {
+			const s = await this.runtime.controlSnapshot();
+			const u = [...Object.values(s.usage.models), ...Object.values(s.usage.tools)];
+			const tok = u.reduce((n, x) => n + x.totalTokens, 0);
+			const cost = u.reduce((n, x) => n + x.cost.total, 0);
+			return {
+				text: `${this.bot.name}\n状态：${s.state} · epoch=${s.epoch}\n模型：${s.provider}/${s.model}（${this.bot.reasoningEffort}）\n用量：${tok} tokens · $${cost.toFixed(4)}`,
+			};
 		}
+		if (cmd.action.kind === "task") return { text: (await this.runtime.taskStatusForControl()) ?? "暂无任务。" };
 		if (!this.isAdmin(cmd)) return { text: "权限不足：仅管理员可执行此命令。" };
 		if (cmd.action.kind === "model") {
 			const view = this.renderModel("model:r:0", "正在刷新模型列表…");
@@ -174,8 +152,7 @@ export class TelegramControlCommandService {
 		}
 		if (cmd.action.kind === "task_cancel") {
 			const id = cmd.action.data ?? "";
-			const r = await this.runtime.cancelTaskForControl(id);
-			return { text: r.ok ? `已取消 ${id}。` : `未找到任务：${id}。` };
+			return { text: (await this.runtime.cancelTaskForControl(id)).ok ? `已取消 ${id}。` : `未找到任务：${id}。` };
 		}
 		if (cmd.action.kind === "new") {
 			const r = await this.runtime.newSessionForControl();
@@ -195,29 +172,19 @@ export class TelegramControlCommandService {
 	}
 }
 
-const REFRESH_TIMEOUT_MS = 20_000;
-
 export class TelegramControlCoordinator {
-	private readonly pending = new Map<string, { chatId: number; messageId: number; data: string }>();
-	private readonly edits = new Map<string, Promise<void>>();
+	private readonly ac = new AbortController();
+	private readonly pending = new Map<number, { chatId: number; data: string }>();
 	private refresh: Promise<void> | null = null;
-	private abort: AbortController | null = null;
-	private closed = false;
+	private edits = Promise.resolve();
 	constructor(
 		private readonly db: Database,
 		private readonly service: TelegramControlCommandService,
 		private readonly api: BotApi,
 	) {}
-	private enqueueEdit(key: string, fn: () => Promise<void>): Promise<void> {
-		const prev = this.edits.get(key) ?? Promise.resolve();
-		const tracked = prev
-			.then(fn)
-			.catch(() => {})
-			.finally(() => {
-				if (this.edits.get(key) === tracked) this.edits.delete(key);
-			});
-		this.edits.set(key, tracked);
-		return tracked;
+	private enqueueEdit(fn: () => Promise<void>): Promise<void> {
+		this.edits = this.edits.then(fn).catch(() => {});
+		return this.edits;
 	}
 	private async applyMenuEdit(
 		chatId: number,
@@ -225,14 +192,13 @@ export class TelegramControlCoordinator {
 		text: string,
 		markup: InlineKeyboardMarkup,
 	): Promise<void> {
+		if (this.ac.signal.aborted) return;
 		const raw = await this.api.editMessageText(chatId, messageId, text, markup).catch(() => null);
 		if (raw && typeof raw === "object" && "message_id" in raw) persistEditedControlMessage(this.db, raw);
 	}
 	private startRefresh(): void {
-		if (this.closed || this.refresh) return;
-		const ac = new AbortController();
-		this.abort = ac;
-		const signal = AbortSignal.any([ac.signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS)]);
+		if (this.ac.signal.aborted || this.refresh) return;
+		const signal = AbortSignal.any([this.ac.signal, AbortSignal.timeout(REFRESH_TIMEOUT_MS)]);
 		const run = awaitWithContext(
 			this.service.runtime.refreshModels(signal),
 			withAbortSignal(signal, BACKGROUND_CONTEXT),
@@ -242,41 +208,37 @@ export class TelegramControlCoordinator {
 				() => "模型列表刷新失败，以下为缓存列表。",
 			)
 			.then((note) => {
-				if (this.closed) return;
-				for (const key of [...this.pending.keys()]) {
-					void this.enqueueEdit(key, async () => {
-						const cur = this.pending.get(key);
-						if (!cur || this.closed) return;
-						this.pending.delete(key);
+				if (this.ac.signal.aborted) return;
+				for (const messageId of [...this.pending.keys()]) {
+					void this.enqueueEdit(async () => {
+						const cur = this.pending.get(messageId);
+						if (!cur || this.ac.signal.aborted) return;
+						this.pending.delete(messageId);
 						const view = this.service.renderModel(cur.data, note) ?? this.service.renderModel("model:r:0", note);
-						if (!view) return;
-						await this.applyMenuEdit(cur.chatId, cur.messageId, view.text, view.replyMarkup);
+						if (view) await this.applyMenuEdit(cur.chatId, messageId, view.text, view.replyMarkup);
 					});
 				}
 			})
 			.catch(() => {})
 			.finally(() => {
 				if (this.refresh === run) this.refresh = null;
-				if (this.abort === ac) this.abort = null;
 			});
 		this.refresh = run;
 	}
 	async dispatch(cmd: TelegramControlCommand): Promise<void> {
-		if (this.closed) return;
+		if (this.ac.signal.aborted) return;
 		const reply = await this.service.handle(cmd);
-		if (this.closed) return;
+		if (this.ac.signal.aborted) return;
 		if (cmd.callbackQueryId) {
-			const key = `${cmd.chatId}:${cmd.messageId}`;
 			const data = cmd.action.data ?? "";
 			if (reply.text && reply.replyMarkup) {
-				const text = reply.text;
-				const markup = reply.replyMarkup;
-				if (data.startsWith("model:s:")) this.pending.delete(key);
+				const { text, replyMarkup } = reply;
+				if (data.startsWith("model:s:")) this.pending.delete(cmd.messageId);
 				else {
-					const item = this.pending.get(key);
+					const item = this.pending.get(cmd.messageId);
 					if (item) item.data = data;
 				}
-				await this.enqueueEdit(key, () => this.applyMenuEdit(cmd.chatId, cmd.messageId, text, markup));
+				await this.enqueueEdit(() => this.applyMenuEdit(cmd.chatId, cmd.messageId, text, replyMarkup));
 			}
 			await this.api.answerCallbackQuery(cmd.callbackQueryId, reply.callbackNotice).catch(() => {});
 			return;
@@ -289,18 +251,16 @@ export class TelegramControlCoordinator {
 			this.service.consumeReply(inserted.chat_id, inserted.message_id);
 			return inserted;
 		});
-		if (!this.closed && cmd.action.kind === "model" && reply.replyMarkup) {
-			const key = `${row.chat_id}:${row.message_id}`;
-			this.pending.set(key, { chatId: row.chat_id, messageId: row.message_id, data: "model:r:0" });
+		if (!this.ac.signal.aborted && cmd.action.kind === "model" && reply.replyMarkup) {
+			this.pending.set(row.message_id, { chatId: row.chat_id, data: "model:r:0" });
 			this.startRefresh();
 		}
 	}
 	async drain(): Promise<void> {
-		this.closed = true;
 		this.pending.clear();
-		this.abort?.abort();
+		this.ac.abort();
 		await this.refresh;
-		await Promise.allSettled([...this.edits.values()]);
+		await this.edits;
 	}
 }
 
