@@ -81,6 +81,7 @@ export default {
 
 	// ===== Retention in days =====
 	raw_update_retention_days: 30, // raw Telegram updates
+	message_event_retention_days: 365, // message events
 
 	// Numeric Telegram user ids allowed to use /model, /new, /compact, /task cancel and /box.
 	// Empty denies those commands to everyone.
