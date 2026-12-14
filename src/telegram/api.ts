@@ -37,6 +37,12 @@ export interface InlineKeyboardMarkup {
 	inline_keyboard: { text: string; callback_data: string }[][];
 }
 
+export interface UploadFile {
+	field: string;
+	name: string;
+	bytes: Uint8Array;
+}
+
 function replyParams(replyToMessageId?: number) {
 	return replyToMessageId
 		? { reply_parameters: { message_id: replyToMessageId, allow_sending_without_reply: true } }
@@ -49,11 +55,51 @@ export class BotApi {
 		this.token = token;
 	}
 
-	private redact(error: unknown): never {
-		if (error instanceof Error && this.token && error.message.includes(this.token)) {
-			error.message = error.message.replaceAll(this.token, "[REDACTED]");
+	private async request(
+		path: string,
+		timeoutMs: number,
+		opts?: { body?: string | FormData; signal?: AbortSignal },
+	): Promise<Response> {
+		const timeout = AbortSignal.timeout(timeoutMs);
+		const signal = opts?.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
+		const body = opts?.body;
+		try {
+			return await fetch(
+				`${API_BASE}/${path}`,
+				body === undefined
+					? { signal }
+					: {
+							method: "POST",
+							...(typeof body === "string" ? { headers: { "content-type": "application/json" } } : {}),
+							body,
+							signal,
+						},
+			);
+		} catch (error) {
+			if (error instanceof Error && this.token && error.message.includes(this.token)) {
+				error.message = error.message.replaceAll(this.token, "[REDACTED]");
+			}
+			throw error;
 		}
-		throw error;
+	}
+
+	private async api<T>(method: string, body: string | FormData, timeoutMs: number, signal?: AbortSignal): Promise<T> {
+		const res = await this.request(`bot${this.token}/${method}`, timeoutMs, { body, signal });
+		let parsed: ApiResponse<T>;
+		try {
+			parsed = (await res.json()) as ApiResponse<T>;
+		} catch {
+			// intermediaries can answer with HTML/text (e.g. 502 pages); keep the HTTP status
+			throw new TelegramApiError(res.status, `non-JSON response (HTTP ${res.status})`, null, "non_json");
+		}
+		if (!parsed.ok) {
+			throw new TelegramApiError(
+				parsed.error_code ?? res.status,
+				parsed.description ?? "unknown",
+				parsed.parameters?.retry_after ?? null,
+			);
+		}
+		return parsed.result as T;
 	}
 
 	async call<T = unknown>(
@@ -62,21 +108,7 @@ export class BotApi {
 		timeoutMs: number = CALL_TIMEOUT_MS,
 		externalSignal?: AbortSignal,
 	): Promise<T> {
-		const signal = externalSignal
-			? AbortSignal.any([externalSignal, AbortSignal.timeout(timeoutMs)])
-			: AbortSignal.timeout(timeoutMs);
-		let res: Response;
-		try {
-			res = await fetch(`${API_BASE}/bot${this.token}/${method}`, {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify(params),
-				signal,
-			});
-		} catch (error) {
-			this.redact(error);
-		}
-		return await parseApiResponse<T>(res);
+		return await this.api<T>(method, JSON.stringify(params), timeoutMs, externalSignal);
 	}
 
 	/** Multipart call for uploads; `files` are attached under their field names. */
@@ -87,20 +119,11 @@ export class BotApi {
 		timeoutMs: number = UPLOAD_TIMEOUT_MS,
 	): Promise<T> {
 		const form = new FormData();
-		for (const [key, value] of Object.entries(params))
+		for (const [key, value] of Object.entries(params)) {
 			form.append(key, typeof value === "string" ? value : JSON.stringify(value));
-		for (const file of files) form.append(file.field, new Blob([file.bytes]), file.name);
-		let res: Response;
-		try {
-			res = await fetch(`${API_BASE}/bot${this.token}/${method}`, {
-				method: "POST",
-				body: form,
-				signal: AbortSignal.timeout(timeoutMs),
-			});
-		} catch (error) {
-			this.redact(error);
 		}
-		return await parseApiResponse<T>(res);
+		for (const file of files) form.append(file.field, new Blob([file.bytes]), file.name);
+		return await this.api<T>(method, form, timeoutMs);
 	}
 
 	getMe(): Promise<{ id: number; username: string; first_name: string; is_bot: boolean }> {
@@ -114,11 +137,7 @@ export class BotApi {
 	getUpdates(offset: number, timeoutSec: number, signal?: AbortSignal): Promise<unknown[]> {
 		return this.call(
 			"getUpdates",
-			{
-				offset,
-				timeout: timeoutSec,
-				allowed_updates: ["message", "edited_message", "callback_query"],
-			},
+			{ offset, timeout: timeoutSec, allowed_updates: ["message", "edited_message", "callback_query"] },
 			timeoutSec * 1000 + LONG_POLL_GRACE_MS,
 			signal,
 		);
@@ -174,15 +193,10 @@ export class BotApi {
 	}
 
 	sendSticker(chatId: number, fileId: string, replyToMessageId?: number): Promise<Record<string, unknown>> {
-		return this.call("sendSticker", {
-			chat_id: chatId,
-			sticker: fileId,
-			...replyParams(replyToMessageId),
-		});
+		return this.call("sendSticker", { chat_id: chatId, sticker: fileId, ...replyParams(replyToMessageId) });
 	}
 
-	/** Bots get one non-paid reaction per message; re-setting the same emoji is idempotent. */
-	/** Idempotent, so a flood-limit answer is simply waited out (batches of reactions hit it). */
+	/** Bots get one non-paid reaction per message; idempotent, so flood-limits are waited out. */
 	async setMessageReaction(chatId: number, messageId: number, emoji: string): Promise<true> {
 		for (let attempt = 0; ; attempt++) {
 			try {
@@ -212,21 +226,14 @@ export class BotApi {
 	}
 
 	async downloadFile(filePath: string, externalSignal?: AbortSignal): Promise<Uint8Array> {
-		const signal = externalSignal
-			? AbortSignal.any([externalSignal, AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS)])
-			: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS);
-		let res: Response;
-		try {
-			res = await fetch(`${API_BASE}/file/bot${this.token}/${filePath}`, { signal });
-		} catch (error) {
-			this.redact(error);
-		}
+		const res = await this.request(`file/bot${this.token}/${filePath}`, DOWNLOAD_TIMEOUT_MS, {
+			signal: externalSignal,
+		});
 		if (!res.ok) {
 			await res.body?.cancel();
 			throw new TelegramApiError(res.status, `file download failed: ${filePath}`);
 		}
-		const declared = Number(res.headers.get("content-length") ?? "0");
-		if (declared > DOWNLOAD_MAX_BYTES) {
+		if (Number(res.headers.get("content-length")) > DOWNLOAD_MAX_BYTES) {
 			await res.body?.cancel();
 			throw new TelegramApiError(413, "file exceeds 20 MB download limit");
 		}
@@ -264,124 +271,29 @@ export class BotApi {
 		files: readonly Omit<UploadFile, "field">[],
 		replyToMessageId?: number,
 	): Promise<Record<string, unknown>[]> {
+		const uploads = files.map((file, i) => ({ ...file, field: `f${i}` }));
 		const reply = replyParams(replyToMessageId);
-		if (files.length === 1) {
+		if (uploads.length === 1) {
 			const method = kind === "photo" ? "sendPhoto" : "sendDocument";
 			const params = { chat_id: chatId, [kind]: "attach://f0", ...reply };
-			return [await this.upload<Record<string, unknown>>(method, params, [{ ...files[0]!, field: "f0" }])];
+			return [await this.upload<Record<string, unknown>>(method, params, uploads)];
 		}
-		const media = files.map((_, index) => ({ type: kind, media: `attach://f${index}` }));
-		return await this.upload<Record<string, unknown>[]>(
-			"sendMediaGroup",
-			{ chat_id: chatId, media, ...reply },
-			files.map((file, index) => ({ ...file, field: `f${index}` })),
-		);
+		const media = uploads.map(({ field }) => ({ type: kind, media: `attach://${field}` }));
+		const params = { chat_id: chatId, media, ...reply };
+		return await this.upload<Record<string, unknown>[]>("sendMediaGroup", params, uploads);
 	}
 }
 
-export interface UploadFile {
-	field: string;
-	name: string;
-	bytes: Uint8Array;
+function stripVariation(value: string): string {
+	return value.replaceAll("\ufe0f", "");
 }
 
-async function parseApiResponse<T>(res: Response): Promise<T> {
-	let body: ApiResponse<T>;
-	try {
-		body = (await res.json()) as ApiResponse<T>;
-	} catch {
-		// intermediaries can answer with HTML/text (e.g. 502 pages); keep the HTTP status
-		throw new TelegramApiError(res.status, `non-JSON response (HTTP ${res.status})`, null, "non_json");
-	}
-	if (!body.ok) {
-		throw new TelegramApiError(
-			body.error_code ?? res.status,
-			body.description ?? "unknown",
-			body.parameters?.retry_after ?? null,
-		);
-	}
-	return body.result as T;
-}
-
-// The fixed ReactionTypeEmoji enum (https://core.telegram.org/bots/api#reactiontypeemoji,
-// captured 2026-09-21). Both sides strip U+FE0F variation selectors, so "❤" and "❤️"
-// spellings of the same emoji are equivalent; ZWJ sequences stay explicit.
+// Fixed ReactionTypeEmoji enum (https://core.telegram.org/bots/api#reactiontypeemoji, captured 2026-09-21).
+// U+FE0F variation selectors are stripped on lookup so "❤" and "❤️" match; ZWJ sequences stay explicit.
 const REACTION_EMOJIS: ReadonlySet<string> = new Set(
-	[
-		"❤",
-		"👍",
-		"👎",
-		"🔥",
-		"🥰",
-		"👏",
-		"😁",
-		"🤔",
-		"🤯",
-		"😱",
-		"🤬",
-		"😢",
-		"🎉",
-		"🤩",
-		"🤮",
-		"💩",
-		"🙏",
-		"👌",
-		"🕊",
-		"🤡",
-		"🥱",
-		"🥴",
-		"😍",
-		"🐳",
-		"❤\u200d🔥",
-		"🌚",
-		"🌭",
-		"💯",
-		"🤣",
-		"⚡",
-		"🍌",
-		"🏆",
-		"💔",
-		"🤨",
-		"😐",
-		"🍓",
-		"🍾",
-		"💋",
-		"🖕",
-		"😈",
-		"😴",
-		"😭",
-		"🤓",
-		"👻",
-		"👨\u200d💻",
-		"👀",
-		"🎃",
-		"🙈",
-		"😇",
-		"😨",
-		"🤝",
-		"✍",
-		"🤗",
-		"🫡",
-		"🎅",
-		"🎄",
-		"☃",
-		"💅",
-		"🤪",
-		"🗿",
-		"🆒",
-		"💘",
-		"🙉",
-		"🦄",
-		"😘",
-		"💊",
-		"🙊",
-		"😎",
-		"👾",
-		"🤷\u200d♂",
-		"🤷",
-		"🤷\u200d♀",
-		"😡",
-	].map((emoji) => emoji.replaceAll("\ufe0f", "")),
+	stripVariation(
+		"❤ 👍 👎 🔥 🥰 👏 😁 🤔 🤯 😱 🤬 😢 🎉 🤩 🤮 💩 🙏 👌 🕊 🤡 🥱 🥴 😍 🐳 ❤\u200d🔥 🌚 🌭 💯 🤣 ⚡ 🍌 🏆 💔 🤨 😐 🍓 🍾 💋 🖕 😈 😴 😭 🤓 👻 👨\u200d💻 👀 🎃 🙈 😇 😨 🤝 ✍ 🤗 🫡 🎅 🎄 ☃ 💅 🤪 🗿 🆒 💘 🙉 🦄 😘 💊 🙊 😎 👾 🤷\u200d♂ 🤷 🤷\u200d♀ 😡",
+	).split(" "),
 );
 
 /**
@@ -389,7 +301,7 @@ const REACTION_EMOJIS: ReadonlySet<string> = new Set(
  * further (`getChat.available_reactions`); `allowed` is that narrowed set when known.
  */
 export function isReactionEmoji(value: string, allowed?: ReadonlySet<string> | null): boolean {
-	const emoji = value.replaceAll("\ufe0f", "");
+	const emoji = stripVariation(value);
 	return REACTION_EMOJIS.has(emoji) && (allowed == null || allowed.has(emoji));
 }
 
@@ -398,7 +310,7 @@ export function groupReactionAllowlist(chat: { available_reactions?: { type: str
 	if (!chat.available_reactions) return null;
 	return new Set(
 		chat.available_reactions.flatMap((reaction) =>
-			reaction.type === "emoji" && reaction.emoji ? [reaction.emoji.replaceAll("\ufe0f", "")] : [],
+			reaction.type === "emoji" && reaction.emoji ? [stripVariation(reaction.emoji)] : [],
 		),
 	);
 }
