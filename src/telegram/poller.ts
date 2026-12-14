@@ -23,11 +23,19 @@ export class Poller {
 	stop = () => this.abort.abort();
 	async run(): Promise<void> {
 		const { signal } = this.abort;
-		let backoff = 1000;
-		let connected = false;
-		while (!signal.aborted) {
+		const [ins, sel, del] = [this.db.prepare(INS), this.db.prepare(SEL), this.db.prepare(DEL)];
+		const deliver = async () => {
+			while (!signal.aborted) {
+				const row = sel.get() as unknown as (PendingDispatch & { json: string }) | undefined;
+				if (!row) return;
+				const { json, ...result } = row;
+				await this.onMessage(result, JSON.parse(json));
+				del.run(result.updateId);
+			}
+		};
+		for (let backoff = 1000, connected = false; !signal.aborted; ) {
 			try {
-				await this.deliverPending();
+				await deliver();
 				if (signal.aborted) break;
 				const updates = await this.api.getUpdates(this.offset(), 25, signal);
 				if (!connected) {
@@ -36,7 +44,15 @@ export class Poller {
 				}
 				for (const update of updates) {
 					if (signal.aborted) break;
-					await this.receive(update);
+					const { update_id: id, callback_query: cb } = update as { update_id: number; callback_query?: unknown };
+					if (id < this.offset()) continue;
+					if (cb) await this.onCallback?.(update);
+					transaction(this.db, () => {
+						const r = ingestUpdate(this.db, update, this.groupChatId);
+						if (r.kind === "inserted" || r.kind === "edited") ins.run(id, r.kind, r.chatId!, r.messageId!);
+						setDaemonState(this.db, "update_offset", String(id + 1));
+					});
+					await deliver();
 				}
 				backoff = 1000;
 			} catch (err) {
@@ -53,27 +69,6 @@ export class Poller {
 				await delay(retryMs, undefined, { signal }).catch(() => {});
 				if (!fixed) backoff = Math.min(backoff * 2, 60_000);
 			}
-		}
-	}
-	private async receive(update: unknown): Promise<void> {
-		const { update_id: id, callback_query: cb } = update as { update_id: number; callback_query?: unknown };
-		if (cb && id >= this.offset()) await this.onCallback?.(update);
-		transaction(this.db, () => {
-			const r = ingestUpdate(this.db, update, this.groupChatId);
-			if (r.kind === "inserted" || r.kind === "edited") this.db.prepare(INS).run(id, r.kind, r.chatId!, r.messageId!);
-			setDaemonState(this.db, "update_offset", String(id + 1));
-		});
-		await this.deliverPending();
-	}
-	private async deliverPending(): Promise<void> {
-		const sel = this.db.prepare(SEL);
-		const del = this.db.prepare(DEL);
-		while (!this.abort.signal.aborted) {
-			const row = sel.get() as unknown as (PendingDispatch & { json: string }) | undefined;
-			if (!row) return;
-			const { json, ...result } = row;
-			await this.onMessage(result, JSON.parse(json));
-			del.run(result.updateId);
 		}
 	}
 }

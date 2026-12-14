@@ -29,8 +29,15 @@ async function main(): Promise<void> {
 		setDaemonState(db, "bot_user_id", String(me.id));
 	}
 	setDaemonState(db, "bot_username", me.username);
-	const pruned = applyRetention(db, config.retention);
-	if (pruned.rawUpdates > 0) log.info("daemon", "retention_applied", { raw_updates: pruned.rawUpdates });
+	const runRetention = () => {
+		try {
+			const { rawUpdates } = applyRetention(db, config.retention);
+			if (rawUpdates > 0) log.info("daemon", "retention_applied", { raw_updates: rawUpdates });
+		} catch (e: unknown) {
+			log.warn("daemon", "retention_failed", { category: errorCategory(e) });
+		}
+	};
+	runRetention();
 	const runtime = new BotRuntime(db, bot, config, models, { api, decider });
 	await runtime.init();
 	const router = new MessageRouter(db, { userId: me.id, username: me.username, name: bot.name }, runtime);
@@ -48,15 +55,24 @@ async function main(): Promise<void> {
 		if (cmd) await coordinator.dispatch(cmd);
 	};
 	const poller = new Poller(db, api, chat, onMsg, onCb);
-	let stopping = false;
-	let pollerRun: Promise<void> = Promise.resolve();
-	async function shutdown(signal: string, exitCode = 0) {
-		if (stopping) return;
-		stopping = true;
+	const retentionTimer = setInterval(runRetention, 3_600_000).unref();
+	let hard: ReturnType<typeof setTimeout> | undefined;
+	const stop = (signal: string) => {
+		if (hard) return;
 		log.info("daemon", "shutdown_started", { signal });
-		const hard = setTimeout(() => process.exit(1), 35_000).unref();
+		hard = setTimeout(() => process.exit(1), 35_000).unref();
 		poller.stop();
-		await Promise.allSettled([pollerRun]);
+	};
+	for (const s of ["SIGTERM", "SIGINT"] as const) process.on(s, () => stop(s));
+	log.info("daemon", "ready", { pid: process.pid, group_peer_id: config.groupPeerId });
+	let exitCode = 0;
+	try {
+		await poller.run();
+	} catch {
+		exitCode = 1;
+		stop("poller_fatal");
+	} finally {
+		clearInterval(retentionTimer);
 		await coordinator.drain();
 		await runtime.stop().catch((e: unknown) => {
 			log.warn("daemon", "runtime_stop_failed", { category: errorCategory(e) });
@@ -64,12 +80,8 @@ async function main(): Promise<void> {
 		await runtime.catalog.settleCredentialWrites().catch(() => {});
 		db.close();
 		clearTimeout(hard);
-		process.exit(exitCode);
 	}
-	for (const s of ["SIGTERM", "SIGINT"] as const) process.on(s, () => void shutdown(s));
-	log.info("daemon", "ready", { pid: process.pid, group_peer_id: config.groupPeerId });
-	pollerRun = poller.run();
-	await pollerRun.catch(() => shutdown("poller_fatal", 1));
+	process.exit(exitCode);
 }
 
 try {
