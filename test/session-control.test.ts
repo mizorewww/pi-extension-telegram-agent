@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { configDirectory, defaultConfigPath, loadConfig, stateDirectory } from "../src/config.ts";
 import { updateBotModelConfig } from "../src/onboarding/config-core.ts";
 import { addCron, describeCrons, parseSchedule, removeCron, tickCrons } from "../src/agent/cron.ts";
-import { truncateWellFormed } from "../src/tools/semantic.ts";
 import { groupMessage, openDb, recentGroupMessages } from "../src/db/db.ts";
 import {
 	parseTelegramControlCommand,
@@ -16,7 +15,7 @@ import {
 	TelegramControlCommandService,
 } from "../src/telegram/control-command.ts";
 
-import { renderMessages } from "../src/agent/serialize.ts";
+import { renderMessages, truncateWellFormed } from "../src/agent/serialize.ts";
 import { queryMessages } from "../src/tools/messages.ts";
 import { TelegramControlCoordinator } from "../src/telegram/control-command.ts";
 import type { BotApi } from "../src/telegram/api.ts";

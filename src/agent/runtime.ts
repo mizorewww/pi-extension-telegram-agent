@@ -20,7 +20,7 @@ import { buildSystemPrompt, REPLY_RECOVERY_PROMPT, SYSTEM_NOTE_LABEL } from "./p
 import { guardModels } from "./provider-guard.ts";
 import type { IncomingMessage, TriggerResult } from "./router.ts";
 import { buildTools } from "./runtime-tools.ts";
-import { type MessageRow, renderMessages } from "./serialize.ts";
+import { type MessageRow, renderMessages, truncateWellFormed } from "./serialize.ts";
 
 export const TelegramState = pi.defineDoc<{ epoch: number; release: string; stickers: string }>({
 	kind: "telegram.state",
@@ -206,7 +206,7 @@ export class BotRuntime {
 		const v = m?.kind ? this.mediaMeta(m.file_unique_id)?.vision : null;
 		const t = v ? (JSON.parse(v) as { text?: string | null }).text?.trim() : "";
 		return t
-			? `[media_update #${row.message_id}] [${m!.kind === "photo" ? "图片" : m!.kind}: ${t}]`.slice(0, 4_000)
+			? truncateWellFormed(`[media_update #${row.message_id}] [${m!.kind === "photo" ? "图片" : m!.kind}: ${t}]`, 4_000)
 			: null;
 	}
 	private async fetchImage(m: Media): Promise<ImageContent | null> {
@@ -291,8 +291,8 @@ export class BotRuntime {
 		const editRep = row.reply_to_message_id != null ? ` ↪ #${row.reply_to_message_id}:` : "";
 		const line =
 			kind === "edited"
-				? `[message_edit #${row.message_id}]${editRep} ${(row.text ?? row.caption ?? "").slice(0, 4_000) || "[empty]"}`
-				: renderMessages(this.db, [row]).slice(0, 4_000);
+				? `[message_edit #${row.message_id}]${editRep} ${truncateWellFormed(row.text ?? row.caption ?? "", 4_000) || "[empty]"}`
+				: truncateWellFormed(renderMessages(this.db, [row]), 4_000);
 		const text = [line, ...notes].join("\n");
 		const content = images.length > 0 ? [{ type: "text" as const, text }, ...images] : text;
 		const m = parseMedia(row);

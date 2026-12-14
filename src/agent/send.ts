@@ -5,6 +5,7 @@ import { type Database, groupMessage } from "../db/db.ts";
 import type { WorkBox } from "../sandbox/box.ts";
 import type { BotApi } from "../telegram/api.ts";
 import { insertSentMessage } from "../telegram/ingest.ts";
+import { truncateWellFormed } from "./serialize.ts";
 
 const MB = 1024 * 1024;
 const PHOTO_EXT = /\.(?:jpe?g|png|webp)$/i;
@@ -115,8 +116,11 @@ export function makeSend(db: Database, chatId: number, api: BotApi, box: WorkBox
 
 			try {
 				if (p.rich) {
-					for (let i = 0; i < p.rich.length; i += 3800)
-						record(await sendText(api, chatId, p.rich.slice(i, i + 3800), replyTo()));
+					for (let i = 0; i < p.rich.length; ) {
+						const chunk = truncateWellFormed(p.rich.slice(i), 3800);
+						record(await sendText(api, chatId, chunk, replyTo()));
+						i += chunk.length;
+					}
 				} else if (p.message) {
 					record(await sendText(api, chatId, p.message, p.reply_to));
 				}

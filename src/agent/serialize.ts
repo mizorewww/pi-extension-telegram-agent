@@ -8,8 +8,15 @@ export type MessageRow = Record<"chat_id" | "message_id" | "date" | "is_bot", nu
 const PSQL =
 	"SELECT display_name,username,COALESCE(text,caption) AS text,media FROM messages WHERE chat_id=? AND message_id=?";
 const p2 = (n: number) => String(n).padStart(2, "0");
+export function truncateWellFormed(value: string, maxUnits: number): string {
+	if (value.length <= maxUnits) return value.toWellFormed();
+	let end = Math.max(0, maxUnits);
+	if (end > 0 && value.charCodeAt(end - 1) >= 0xd800 && value.charCodeAt(end - 1) <= 0xdbff) end--;
+	return value.slice(0, end).toWellFormed();
+}
+
 const bound = (t: string, n: number) =>
-	n <= 0 ? "" : t.length <= n ? t : n <= 12 ? t.slice(0, n) : `${t.slice(0, n - 12)}\n[truncated]`;
+	t.length > n && n > 12 ? `${truncateWellFormed(t, n - 12)}\n[truncated]` : truncateWellFormed(t, n);
 export function fmtDateTime(sec: number): string {
 	const d = new Date(sec * 1000);
 	const day = `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}`;
