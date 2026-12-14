@@ -1,15 +1,20 @@
+import { log } from "../observability/log.ts";
 import { type Database, getDaemonState, setDaemonState, transaction } from "../db/db.ts";
 
 export type CronJob = { id: string; schedule: string; prompt: string; next: number; once: boolean };
 
 const FIELD = /^(\*|\d+(-\d+)?)(\/[1-9]\d*)?(,(\*|\d+(-\d+)?)(\/[1-9]\d*)?)*$/;
-const match = (expr: string, v: number, min: number, max: number) =>
-	FIELD.test(expr) &&
-	expr.split(",").some((p) => {
-		const [r, s = "1"] = p.split("/");
-		const [lo, hi = lo] = r === "*" ? [min, max] : r!.split("-").map(Number);
-		return lo! >= min && hi! <= max && lo! <= hi! && v >= lo! && v <= hi! && (v - lo!) % Number(s) === 0;
-	});
+function field(expr: string, min: number, max: number) {
+	if (!FIELD.test(expr)) throw new Error("invalid cron field");
+	const values = new Set<number>();
+	for (const part of expr.split(",")) {
+		const [range, step = "1"] = part.split("/");
+		const [lo, hi = lo] = range === "*" ? [min, max] : range!.split("-").map(Number);
+		if (lo! < min || hi! > max || lo! > hi!) throw new Error("invalid cron range");
+		for (let i = lo!; i <= hi!; i += Number(step)) values.add(i);
+	}
+	return values;
+}
 
 export function parseSchedule(spec: string, now = Date.now()): { next: number; once: boolean } {
 	const rel = /^\+?(\d+)\s*(s|m|h|d)$/i.exec(spec.trim());
@@ -25,17 +30,23 @@ export function parseSchedule(spec: string, now = Date.now()): { next: number; o
 			throw new Error("expected future ISO datetime, +Nm/h/d, or 5-field cron");
 		return { next, once: true };
 	}
-	const [m, h, dom, mon, dow] = parts as [string, string, string, string, string];
-	for (let t = (Math.floor(now / 60_000) + 1) * 60_000, i = 0; i < 527_040; i++, t += 60_000) {
-		const d = new Date(t);
-		if (
-			match(m, d.getMinutes(), 0, 59) &&
-			match(h, d.getHours(), 0, 23) &&
-			match(dom, d.getDate(), 1, 31) &&
-			match(mon, d.getMonth() + 1, 1, 12) &&
-			(match(dow, d.getDay(), 0, 7) || (d.getDay() === 0 && match(dow, 7, 0, 7)))
-		)
-			return { next: t, once: false };
+	const minute = field(parts[0]!, 0, 59),
+		hour = field(parts[1]!, 0, 23),
+		day = field(parts[2]!, 1, 31),
+		month = field(parts[3]!, 1, 12),
+		weekday = field(parts[4]!, 0, 7);
+	if (weekday.has(7)) weekday.add(0);
+	// Skip unmatched local dates. On eligible dates walk actual minutes, including both
+	// occurrences of a repeated DST hour. A Gregorian weekday/date cycle spans 400 years.
+	const date = new Date((Math.floor(now / 60000) + 1) * 60000);
+	const end = date.getFullYear() + 400;
+	while (date.getFullYear() < end) {
+		if (!month.has(date.getMonth() + 1) || !day.has(date.getDate()) || !weekday.has(date.getDay())) {
+			date.setHours(24, 0, 0, 0);
+			continue;
+		}
+		if (hour.has(date.getHours()) && minute.has(date.getMinutes())) return { next: date.getTime(), once: false };
+		date.setTime(date.getTime() + 60000);
 	}
 	throw new Error("invalid cron schedule");
 }
@@ -80,19 +91,27 @@ export async function tickCrons(
 	fire: (job: CronJob) => boolean | Promise<boolean>,
 	now = Date.now(),
 ): Promise<void> {
-	const due = read(db).filter((j) => j.next <= now);
-	if (due.length === 0) return;
-	const fired = new Set<string>();
-	for (const job of due) {
-		if (await fire(job)) fired.add(`${job.id}:${job.next}`);
+	for (const job of read(db)) {
+		if (job.next > now) continue;
+		try {
+			if (!(await fire(job))) continue;
+			transaction(db, () => {
+				const jobs = read(db);
+				const current = jobs.find((j) => j.id === job.id && j.next === job.next);
+				if (!current) return;
+				if (!current.once) {
+					try {
+						current.next = parseSchedule(current.schedule, now).next;
+					} catch {
+						log.warn("cron", "invalid_schedule", { job_id: job.id });
+						current.once = true;
+					}
+				}
+				if (current.once) jobs.splice(jobs.indexOf(current), 1);
+				write(db, jobs);
+			});
+		} catch {
+			log.warn("cron", "dispatch_failed", { job_id: job.id });
+		}
 	}
-	if (fired.size === 0) return;
-	transaction(db, () => {
-		write(
-			db,
-			read(db).flatMap((j) =>
-				!fired.has(`${j.id}:${j.next}`) ? [j] : j.once ? [] : [{ ...j, next: parseSchedule(j.schedule, now).next }],
-			),
-		);
-	});
 }
