@@ -39,7 +39,7 @@ const SIMPLE: Record<string, string> = {
 	"/compact": "compact",
 };
 const HELP =
-	"Telegram Agent 控制\n/help 帮助\n/status 状态\n/task 任务\n/task cancel <id> 取消任务（管理员）\n/model 模型（管理员）\n/new 新会话（管理员）\n/compact 压缩（管理员）\n/box reset 清空工作区（管理员）";
+	"Telegram Agent 控制\n/help 帮助\n/status 状态\n/task [status] 查看后台任务与定时任务\n/task cancel <tN|jN|cN> 取消任务、脚本或定时（管理员）\n/model 模型（管理员）\n/new 新会话（管理员）\n/compact 压缩（管理员）\n/box reset 清空工作区（管理员）";
 const MENU_SQL =
 	"SELECT 1 FROM telegram_control_messages c JOIN messages m USING (chat_id, message_id) WHERE c.chat_id=? AND c.message_id=? AND m.is_bot=1";
 const REFRESH_TIMEOUT_MS = 20_000;
@@ -53,19 +53,25 @@ export function parseTelegramControlCommand(update: unknown, botUsername: string
 	const at = raw.indexOf("@");
 	const [cmd, mention] = at < 0 ? [raw] : [raw.slice(0, at), raw.slice(at + 1)];
 	if (mention !== undefined && mention !== botUsername.toLowerCase()) return null;
-	const rest = m.text.slice(ent.length).trim();
-	const cancel = cmd === "/task" ? /^cancel\s+(\S+)$/i.exec(rest) : null;
-	const action: TelegramControlAction | null = Object.hasOwn(SIMPLE, cmd)
-		? { kind: rest ? "usage" : SIMPLE[cmd] }
-		: cmd === "/task"
-			? !rest
-				? { kind: "task" }
-				: cancel
-					? { kind: "task_cancel", data: cancel[1] }
-					: { kind: "usage" }
-			: cmd === "/box"
-				? { kind: /^reset$/i.test(rest) ? "box_reset" : "usage" }
-				: null;
+	const rawRest = m.text.slice(ent.length);
+	const trimmed = rawRest.trim();
+	const tokens = trimmed ? trimmed.split(/\s+/) : [];
+	const badBoundary = Boolean(rawRest) && !/^\s/.test(rawRest);
+	let action: TelegramControlAction | null = null;
+	if (Object.hasOwn(SIMPLE, cmd)) {
+		action = { kind: badBoundary || tokens.length ? "usage" : SIMPLE[cmd]! };
+	} else if (cmd === "/task") {
+		if (badBoundary) action = { kind: "usage" };
+		else if (tokens.length === 0 || (tokens.length === 1 && tokens[0]!.toLowerCase() === "status"))
+			action = { kind: "task" };
+		else if (tokens.length === 2 && tokens[0]!.toLowerCase() === "cancel" && /^[tcj]\d+$/.test(tokens[1]!))
+			action = { kind: "task_cancel", data: tokens[1]! };
+		else action = { kind: "usage" };
+	} else if (cmd === "/box") {
+		action = {
+			kind: !badBoundary && tokens.length === 1 && tokens[0]!.toLowerCase() === "reset" ? "box_reset" : "usage",
+		};
+	}
 	if (!action) return null;
 	const sender = { id: m.from.id, isBot: Boolean(m.from.is_bot), hasSenderChat: Boolean(m.sender_chat) };
 	return { chatId: m.chat.id, messageId: m.message_id, sender, action };
@@ -144,7 +150,10 @@ export class TelegramControlCommandService {
 				text: `${this.bot.name}\n状态：${s.state} · epoch=${s.epoch}\n模型：${s.provider}/${s.model}（${this.bot.reasoningEffort}）\n用量：${tok} tokens · $${cost.toFixed(4)}`,
 			};
 		}
-		if (cmd.action.kind === "task") return { text: (await this.runtime.taskStatusForControl()) ?? "暂无任务。" };
+		if (cmd.action.kind === "task") {
+			const text = await this.runtime.taskStatusForControl();
+			return { text: text == null ? "没有开启后台任务。" : `任务：\n${text}` };
+		}
 		if (!this.isAdmin(cmd)) return { text: "权限不足：仅管理员可执行此命令。" };
 		if (cmd.action.kind === "model") {
 			const view = this.renderModel("model:r:0", "正在刷新模型列表…");
@@ -152,7 +161,10 @@ export class TelegramControlCommandService {
 		}
 		if (cmd.action.kind === "task_cancel") {
 			const id = cmd.action.data ?? "";
-			return { text: (await this.runtime.cancelTaskForControl(id)).ok ? `已取消 ${id}。` : `未找到任务：${id}。` };
+			const r = await this.runtime.cancelTaskForControl(id);
+			return {
+				text: r.ok ? `已取消 ${id}。` : String(r.code) === "unavailable" ? "没有开启后台任务。" : `未找到任务：${id}。`,
+			};
 		}
 		if (cmd.action.kind === "new") {
 			const r = await this.runtime.newSessionForControl();

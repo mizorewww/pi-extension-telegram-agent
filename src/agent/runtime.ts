@@ -10,8 +10,10 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { AppConfig, BotConfig } from "../config.ts";
 import { type Database, groupMessage, recentGroupMessages } from "../db/db.ts";
 import { loadStickers, projectStickerNotes } from "../media/sticker-catalog.ts";
-import { log } from "../observability/log.ts";
+import { errorCategory, log } from "../observability/log.ts";
 import { WorkBox } from "../sandbox/box.ts";
+import { BOX_RESET_CHECK_MS, runWeeklyBoxReset } from "../sandbox/schedule.ts";
+import type { TaskManager } from "../tasks/manager.ts";
 import type { BotApi } from "../telegram/api.ts";
 import { describeCrons, removeCron, tickCrons } from "./cron.ts";
 import type { Decider } from "./decider.ts";
@@ -46,6 +48,7 @@ const parseMedia = (row: MessageRow): Media | null => (row.media ? (JSON.parse(r
 export class BotRuntime {
 	private harness!: pi.Harness;
 	private conversation!: pi.Conversation;
+	private tasks: TaskManager | null = null;
 	private persona = "";
 	private stickers = "";
 	private stopping = false;
@@ -53,6 +56,8 @@ export class BotRuntime {
 	private doneAt = 0;
 	private cronId?: ReturnType<typeof setInterval>;
 	private cronRun?: Promise<void>;
+	private boxResetId?: ReturnType<typeof setInterval>;
+	private boxResetRun?: Promise<void>;
 	private typingId?: ReturnType<typeof setInterval>;
 	readonly workBox: WorkBox | null;
 	constructor(
@@ -73,22 +78,33 @@ export class BotRuntime {
 		const b = this.bot;
 		this.stickers = await loadStickers(this.db, this.deps.api, b.stickerSets);
 		const registry = pi.createRegistry();
-		for (const ext of await buildTools(this.db, this.config, this.deps.api, this.workBox)) registry.install(ext);
+		const toolHost = {
+			harness: () => this.harness,
+			conversation: () => this.conversation,
+			onTasks: (tasks: TaskManager) => {
+				this.tasks = tasks;
+			},
+			resetBox: () => this.resetBox("tool"),
+		};
+		for (const ext of await buildTools(this.db, this.config, this.deps.api, this.workBox, toolHost))
+			registry.install(ext);
 		const done = () => {
 			this.setTyping(false);
 			this.doneAt = Date.now();
 		};
+		const isRoot = (api: { conversationId: pi.ConversationId }) => api.conversationId === this.conversation?.id;
 		const genHook = pi.hook(pi.GenerationTask, {
-			beforeRequest: async (req, _api, ctx) => {
+			beforeRequest: async (req, api, ctx) => {
+				if (!isRoot(api)) return;
 				this.setTyping(true);
 				return { messages: projectStickerNotes(req.messages, (await this.conversation.context(ctx)).entries) };
 			},
-			afterResponse: (m) => {
-				if (m.stopReason === "error" || m.stopReason === "aborted") done();
+			afterResponse: (m, api) => {
+				if (isRoot(api) && (m.stopReason === "error" || m.stopReason === "aborted")) done();
 			},
-			onYield: (_a, _api, ctx) => this.repairReply(ctx),
-			afterRun: () => {
-				done();
+			onYield: (_a, api, ctx) => (isRoot(api) ? this.repairReply(ctx) : undefined),
+			afterRun: (_r, api) => {
+				if (isRoot(api)) done();
 				return undefined;
 			},
 		});
@@ -134,6 +150,21 @@ export class BotRuntime {
 			tick();
 			this.cronId = setInterval(tick, 15_000).unref();
 		}
+		if (this.workBox) {
+			const box = {
+				busy: () => this.isBusyForMaintenance(),
+				resetBox: (reason: "weekly") => this.resetBox(reason),
+			};
+			const tickBox = () => {
+				this.boxResetRun ??= runWeeklyBoxReset(this.db, box)
+					.catch((e: unknown) => log.warn("sandbox", "weekly_reset_failed", { category: errorCategory(e) }))
+					.finally(() => {
+						this.boxResetRun = undefined;
+					});
+			};
+			tickBox();
+			this.boxResetId = setInterval(tickBox, BOX_RESET_CHECK_MS).unref();
+		}
 	}
 	private setTyping(on: boolean) {
 		if (!on) {
@@ -162,6 +193,14 @@ export class BotRuntime {
 		if (this.changing || live?.run) return "busy";
 		if (live?.compactions?.length) return "compacting";
 		return Date.now() - this.doneAt < this.bot.cooldownMs ? "cooldown" : "idle";
+	}
+	async tasksBusy(): Promise<boolean> {
+		return (await this.tasks?.busy()) ?? false;
+	}
+	async isBusyForMaintenance(): Promise<boolean> {
+		if (this.stopping || this.changing || (await this.tasksBusy())) return true;
+		const live = await this.live();
+		return Boolean(live?.run || live?.compactions?.length);
 	}
 	async controlSnapshot() {
 		const [st, state, usage] = await Promise.all([this.state(), this.samplingState(), this.harness.usage(bg)]);
@@ -315,17 +354,23 @@ export class BotRuntime {
 		const first = (await this.live(ctx))?.run?.first;
 		if (first == null) return;
 		const run = (await this.conversation.context(ctx)).entries.filter((e) => e.id >= first);
-		const sent = run.some((e) => {
+		const idx = run.findLastIndex((e) => {
+			const d = e.data as { direct?: boolean; phase?: string } | undefined;
+			if (e.kind === "telegram.input") return Boolean(d?.direct);
+			return e.kind === "telegram.task" && d?.phase !== "progress";
+		});
+		if (idx < 0) return;
+		const tail = run.slice(idx + 1);
+		const sent = tail.some((e) => {
 			const m = e.model?.[0];
 			if (m?.role !== "toolResult") return false;
 			const t = contentText(m.content);
 			return m.toolName === "send" ? !m.isError || AMBIG.test(t) : t.includes("no_retry");
 		});
-		const needs = run.some((e) => e.kind === "telegram.input" && (e.data as { direct?: boolean } | undefined)?.direct);
-		const retried = run.some(
+		const retried = tail.some(
 			(e) => e.kind === "pi.user" && e.model?.some((m) => contentText(m.content).startsWith(REPLY_RECOVERY_PROMPT)),
 		);
-		return !sent && needs && !retried ? { kind: "continue" as const, continue: REPLY_RECOVERY_PROMPT } : undefined;
+		return !sent && !retried ? { kind: "continue" as const, continue: REPLY_RECOVERY_PROMPT } : undefined;
 	}
 	async refreshModels(signal: AbortSignal): Promise<void> {
 		const cand = await createInstalledPiModelRuntime({ cwd: this.config.configDir });
@@ -365,6 +410,7 @@ export class BotRuntime {
 		const model = this.models.getModel(prov, id)!;
 		const sel = { provider: prov, model: id, reasoningEffort: clampThinkingLevel(model, this.bot.reasoningEffort) };
 		return this.runControl(async () => {
+			if (await this.tasksBusy()) return fail("busy");
 			if (this.models.isUsingOAuth(prov) && process.env.PI_OFFLINE === undefined) {
 				if (!(await this.models.getAuth(model, { signal: AbortSignal.timeout(5_000) }).catch(() => undefined)))
 					return fail("unauthenticated_provider");
@@ -397,28 +443,61 @@ export class BotRuntime {
 	}
 	newSessionForControl() {
 		return this.runControl(async () => {
-			await this.conversation.abort(bg, { background: true });
+			await this.conversation.abort(bg);
+			await this.tasks?.clear();
 			this.setTyping(false);
 			const epoch = await this.configureModel(this.bot, "new");
 			await this.workBox?.reset();
 			return { ok: true as const, epoch };
 		});
 	}
-	resetBoxForControl() {
-		if (!this.workBox) return Promise.resolve(fail("unavailable"));
-		return this.runControl(async () => {
-			await this.conversation.abort(bg, { background: true });
-			await this.workBox!.reset();
-			const model = [{ role: "user" as const, content: "[系统] 工作区已清空。", timestamp: Date.now() }];
-			await this.conversation.submit({ type: "write", entry: { kind: "telegram.note", model } }, bg);
+	private noteBoxReset() {
+		const model = [{ role: "user" as const, content: "[系统] 工作区已清空。", timestamp: Date.now() }];
+		return this.conversation.submit({ type: "write", entry: { kind: "telegram.note", model } }, bg);
+	}
+	async resetBox(reason: "tool" | "weekly" | "admin"): Promise<void> {
+		if (!this.workBox) return;
+		if (reason === "tool") {
+			await this.workBox.reset();
+			await this.noteBoxReset();
+			return;
+		}
+		if (this.stopping || this.changing) throw new Error(this.stopping ? "stopping" : "busy");
+		this.changing = true;
+		try {
+			if (reason === "weekly") {
+				const live = await this.live();
+				if (live?.run || live?.compactions?.length || (await this.tasksBusy())) throw new Error("busy");
+			} else {
+				await this.conversation.abort(bg);
+				await this.tasks?.clear();
+				this.setTyping(false);
+			}
+			await this.workBox.reset();
+			await this.noteBoxReset();
+		} finally {
+			this.changing = false;
+		}
+	}
+	async resetBoxForControl() {
+		if (!this.workBox) return fail("unavailable");
+		if (this.stopping || this.changing) return fail(this.stopping ? "stopping" : "busy");
+		try {
+			await this.resetBox("admin");
 			return { ok: true as const };
-		});
+		} catch {
+			return fail("failed");
+		}
 	}
 	async taskStatusForControl(): Promise<string | null> {
-		return this.bot.tools.send ? describeCrons(this.db) || "no cron jobs" : null;
+		const crons = this.bot.tools.send ? describeCrons(this.db) : "";
+		const parts = [await this.tasks?.describe(), crons].filter(Boolean);
+		return parts.length ? parts.join("\n") : this.bot.tools.send ? "no tasks or cron jobs" : null;
 	}
 	async cancelTaskForControl(id: string) {
-		return removeCron(this.db, id) ? { ok: true as const } : fail("unknown_task");
+		if (id.startsWith("c")) return removeCron(this.db, id) ? { ok: true as const } : fail("unknown_task");
+		if (!this.tasks) return fail("unavailable");
+		return (await this.tasks.cancel(id)) ? { ok: true as const } : fail("unknown_task");
 	}
 	private async fireCron(j: { id: string; schedule: string; prompt: string; next: number }): Promise<boolean> {
 		if (this.stopping || this.changing) return false;
@@ -437,7 +516,8 @@ export class BotRuntime {
 		this.stopping = true;
 		this.setTyping(false);
 		clearInterval(this.cronId);
-		await this.cronRun;
+		clearInterval(this.boxResetId);
+		await Promise.allSettled([this.cronRun, this.boxResetRun]);
 		try {
 			await this.harness?.close(bg);
 		} finally {
