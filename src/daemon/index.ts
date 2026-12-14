@@ -100,9 +100,9 @@ setDaemonState(db, "bot_username", me.username);
 const identity = { userId: me.id, username: me.username, name: bot.name };
 log.info("daemon", "bot_identity_ready", { telegram_user_id: me.id, username: me.username });
 const mediaDir = join(config.dataDir, "media");
-const semantic = config.semantic
+const semantic: SemanticIndex | null = config.semantic
 	? new SemanticIndex(db, config.groupChatId, config.semantic, () =>
-			resolveEmbeddingEndpoint(sharedModelRuntime, config.semantic!.provider),
+			resolveEmbeddingEndpoint(runtime.catalog, config.semantic!.provider),
 		)
 	: null;
 const runtime = new BotRuntime(db, bot, config, sharedModelRuntime, {
@@ -150,7 +150,7 @@ const telegramControl = new TelegramControlCommandService(
 	config.configDir,
 	runtime,
 	config.telegramAdmins,
-	sharedModelRuntime,
+	runtime,
 );
 const telegramControlCoordinator = new TelegramControlCoordinator(db, telegramControl, api);
 void publishTelegramControlMenu(api);
@@ -211,7 +211,7 @@ async function shutdown(signal: string, exitCode = 0) {
 	await runtime
 		.stop()
 		.catch((error: unknown) => log.warn("daemon", "runtime_stop_failed", { category: errorCategory(error) }));
-	await sharedModelRuntime.settleCredentialWrites().catch(() => {});
+	await runtime.catalog.settleCredentialWrites().catch(() => {});
 	db.close();
 	clearTimeout(hardTimer);
 	process.exit(exitCode);

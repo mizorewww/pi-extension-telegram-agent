@@ -1,3 +1,4 @@
+import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { Database } from "../db/db.ts";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type {
@@ -54,7 +55,7 @@ export interface TelegramControlRuntime {
 	changeModelForControl(
 		provider: string,
 		model: string,
-		persist: (selection: ModelControlSelection) => { finalize(): void; rollback(): void },
+		persist: (selection: ModelControlSelection) => { rollback(): void },
 	): Promise<ModelControlResult>;
 }
 
@@ -74,16 +75,16 @@ interface ControlExecutionResult {
 }
 
 export class TelegramControlCommandService {
-	private mutationTail: Promise<void> = Promise.resolve();
-	private mutations = 0;
-
 	constructor(
 		private readonly db: Database,
 		private readonly bot: BotConfig,
 		private readonly rootDir: string,
 		private readonly runtime: TelegramControlRuntime,
 		private readonly admins: readonly TelegramAdmin[],
-		private readonly models?: Pick<ModelRuntime, "getAvailableSnapshot">,
+		readonly directory?: {
+			catalog: Pick<ModelRuntime, "getAvailableSnapshot">;
+			refreshModels(signal: AbortSignal): Promise<void>;
+		},
 	) {}
 
 	async handle(command: ParsedTelegramControlCommand): Promise<TelegramControlResult> {
@@ -107,12 +108,7 @@ export class TelegramControlCommandService {
 				.get(command.chatId, command.messageId)
 		) {
 			result = { text: "", callbackNotice: `菜单已失效，请重新发送 /${command.action.kind}。`, outcome: "stale_menu" };
-		} else if (callback && this.mutations > 0) {
-			result = { text: "", callbackNotice: "有管理操作正在执行，请稍后重试。", outcome: "busy" };
-		} else {
-			const run = () => this.execute(command);
-			result = await (isMutation(command.action) ? this.enqueueMutation(run) : run());
-		}
+		} else result = await this.execute(command);
 		log.info("telegram_control", "command", {
 			command: command.action.kind,
 			sender_id: command.sender.id,
@@ -194,8 +190,8 @@ export class TelegramControlCommandService {
 
 	private async model(data?: string): Promise<ControlExecutionResult> {
 		const bot = this.bot;
-		if (!this.models) return { text: "模型目录暂不可用。", outcome: "unavailable" };
-		const models = this.models.getAvailableSnapshot();
+		if (!this.directory) return { text: "模型目录暂不可用。", outcome: "unavailable" };
+		const models = this.directory.catalog.getAvailableSnapshot();
 		const selection = data ? /^model:s:([a-f0-9]{24})$/.exec(data) : null;
 		if (selection) {
 			const model = models.find((candidate) => modelMenuKey(candidate.provider, candidate.id) === selection[1]);
@@ -223,28 +219,27 @@ export class TelegramControlCommandService {
 			};
 		}
 		const view = renderModelMenu(bot, models, data);
+		if (view && !data) view.text += "\n正在同步 Pi 模型和认证…";
 		return view
 			? { ...view, outcome: "ok" }
 			: { text: "", callbackNotice: "菜单已失效，请重新发送 /model。", outcome: "stale_menu" };
 	}
 
-	private enqueueMutation<T>(operation: () => Promise<T>): Promise<T> {
-		this.mutations++;
-		const result = this.mutationTail.then(operation, operation);
-		this.mutationTail = result
-			.then(
-				() => {},
-				() => {},
-			)
-			.finally(() => {
-				this.mutations--;
-			});
-		return result;
+	menu(page?: string) {
+		const models = this.directory!.catalog.getAvailableSnapshot();
+		return renderModelMenu(this.bot, models, page) ?? renderModelMenu(this.bot, models)!;
 	}
 }
 
+interface PendingMenu {
+	page?: string;
+	edit?: Promise<void>;
+	done?: Promise<void>;
+}
 export class TelegramControlCoordinator {
-	private readonly pending = new Set<Promise<unknown>>();
+	private readonly shutdown = new AbortController();
+	private readonly menus = new Map<number, PendingMenu>();
+	private refresh?: Promise<boolean>;
 
 	constructor(
 		private readonly db: Database,
@@ -252,21 +247,53 @@ export class TelegramControlCoordinator {
 		private readonly api: BotApi,
 	) {}
 
-	dispatch(command: ParsedTelegramControlCommand): Promise<void> {
-		const work = this.handle(command)
-			.catch(() =>
-				log.warn("telegram_control", "operation_failed", { operation: "dispatch", category: "local_failure" }),
+	async drain() {
+		this.shutdown.abort();
+		await Promise.allSettled(Array.from(this.menus.values(), (menu) => menu.done));
+	}
+
+	private async edit(chatId: number, id: number, view: { text: string; replyMarkup?: InlineKeyboardMarkup }) {
+		const raw = await this.api.editMessageText(chatId, id, view.text, view.replyMarkup ?? { inline_keyboard: [] });
+		persistEditedControlMessage(this.db, raw);
+	}
+
+	private sync(chatId: number, id: number) {
+		if (!this.refresh) {
+			const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15000)]);
+			this.refresh = awaitWithContext(
+				this.commands.directory!.refreshModels(signal),
+				withAbortSignal(signal, BACKGROUND_CONTEXT),
 			)
-			.finally(() => this.pending.delete(work));
-		this.pending.add(work);
-		return work;
+				.then(
+					() => true,
+					() => {
+						if (!this.shutdown.signal.aborted)
+							log.warn("telegram_control", "model_sync_failed", { category: "refresh_failed" });
+						return false;
+					},
+				)
+				.finally(() => {
+					this.refresh = undefined;
+				});
+		}
+		const menu: PendingMenu = {};
+		this.menus.set(id, menu);
+		menu.done = this.refresh
+			.then(async (ok) => {
+				await menu.edit?.catch(() => {});
+				if (this.shutdown.signal.aborted || this.menus.get(id) !== menu) return;
+				const view = this.commands.menu(menu.page);
+				view.text += ok ? "\n已同步 Pi 模型和认证。" : "\n同步失败，保留原目录。请重新发送 /model 重试。";
+				menu.edit = this.edit(chatId, id, view);
+				await menu.edit;
+			})
+			.catch(() =>
+				log.warn("telegram_control", "operation_failed", { operation: "menu_sync", category: "request_failed" }),
+			)
+			.finally(() => this.menus.delete(id));
 	}
 
-	async drain(): Promise<void> {
-		await Promise.allSettled([...this.pending]);
-	}
-
-	private async handle(command: ParsedTelegramControlCommand): Promise<void> {
+	async dispatch(command: ParsedTelegramControlCommand): Promise<void> {
 		let operation = "command";
 		try {
 			const result = await this.commands.handle(command);
@@ -282,13 +309,18 @@ export class TelegramControlCoordinator {
 			if (result.text == null) return;
 			if (command.callbackQueryId) {
 				operation = "menu_edit";
-				const raw = await this.api.editMessageText(
-					result.chatId,
-					command.messageId,
-					result.text,
-					result.replyMarkup ?? { inline_keyboard: [] },
-				);
-				persistEditedControlMessage(this.db, raw);
+				const menu = this.menus.get(command.messageId);
+				const data = command.action.kind === "model" ? command.action.data : undefined;
+				const selected = data?.startsWith("model:s:");
+				if (menu) {
+					if (selected) this.menus.delete(command.messageId);
+					else menu.page = data;
+					await menu.edit?.catch(() => {});
+				}
+				const view = selected ? { text: result.text, replyMarkup: result.replyMarkup } : this.commands.menu(data);
+				const edit = this.edit(result.chatId, command.messageId, view);
+				if (menu) menu.edit = edit;
+				await edit;
 				return;
 			}
 			operation = "reply";
@@ -302,6 +334,7 @@ export class TelegramControlCoordinator {
 			);
 			try {
 				this.commands.consumeReply(canonical.chat_id, canonical.message_id);
+				if (command.action.kind === "model" && result.replyMarkup) this.sync(canonical.chat_id, canonical.message_id);
 			} catch (error) {
 				log.warn("telegram_control", "operation_failed", {
 					operation: "reply_marker",

@@ -32,7 +32,7 @@ function validateConfigSource(root: string, source: string): void {
 export function updateBotModelConfig(
 	rootDir: string,
 	selection: Pick<BotConfig, "provider" | "model" | "reasoningEffort">,
-): { finalize(): void; rollback(): void } {
+): { rollback(): void } {
 	const root = resolve(rootDir);
 	const { path, source } = readConfigSource(root);
 	let edited = source;
@@ -44,7 +44,7 @@ export function updateBotModelConfig(
 		edited = replaceTopLevelValue(edited, field, value);
 	validateConfigSource(root, edited);
 	writeAtomic(path, edited, PRIVATE_MODE);
-	return { finalize() {}, rollback: () => writeAtomic(path, source, PRIVATE_MODE) };
+	return { rollback: () => writeAtomic(path, source, PRIVATE_MODE) };
 }
 
 /**

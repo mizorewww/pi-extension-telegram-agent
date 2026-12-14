@@ -19,6 +19,10 @@ import {
 import { groupMessage, listRecentMessageEvents } from "../src/db/message-events.ts";
 import { serializeMessageEvents } from "../src/agent/serialize.ts";
 import { queryMessages } from "../src/tools/messages.ts";
+import { TelegramControlCoordinator } from "../src/telegram/control-command.ts";
+import type { BotApi } from "../src/telegram/api.ts";
+import type { Model, Api } from "@earendil-works/pi-ai";
+import { modelMenuKey } from "../src/telegram/model-menu.ts";
 const CHAT = -1001234567890;
 const roots: string[] = [];
 afterEach(() => {
@@ -195,6 +199,57 @@ test("mutating control commands require a human admin and never reach the provid
 		assert.match((await service.handle(callback(42))).callbackNotice!, /菜单已失效/);
 		service.consumeReply(CHAT, 100);
 		assert.match((await service.handle(callback(99))).callbackNotice!, /权限不足/);
+		// The poller may continue serving callbacks while an admin-only refresh is outstanding.
+		let syncs = 0,
+			sent = 100;
+		const gate = Promise.withResolvers<void>();
+		const directory = {
+			catalog: { getAvailableSnapshot: () => [{ provider: "fixture", id: "old" } as Model<Api>] },
+			async refreshModels() {
+				syncs++;
+				await gate.promise;
+			},
+		};
+		const raw = (id: number, text: string) => ({
+			message_id: id,
+			chat: { id: CHAT },
+			date: 1,
+			from: { id: 11, is_bot: true },
+			text,
+		});
+		const coordinator = new TelegramControlCoordinator(
+			db,
+			new TelegramControlCommandService(
+				db,
+				config.bot,
+				root,
+				{
+					...runtime,
+					changeModelForControl: async () => ({ ok: true, epoch: 1, reasoningEffort: "off" }),
+				},
+				[42],
+				directory,
+			),
+			{
+				sendMessage: async (_chat: number, text: string) => raw(++sent, text),
+				editMessageText: async (_chat: number, id: number, text: string) => ({ ...raw(id, text), edit_date: 2 }),
+				answerCallbackQuery: async () => {},
+			} as unknown as BotApi,
+		);
+		await coordinator.dispatch(command(11, { id: 99 }, "/model"));
+		assert.equal(syncs, 0);
+		await coordinator.dispatch(command(12, { id: 42 }, "/model"));
+		await coordinator.dispatch(command(13, { id: 42 }, "/model"));
+		assert.equal(syncs, 1);
+		const click = (data: string) =>
+			coordinator.dispatch({ ...callback(42), messageId: sent, action: { kind: "model", data } });
+		await click("model:p:" + modelMenuKey("fixture") + ":0");
+		await click("model:s:" + modelMenuKey("fixture", "old"));
+		gate.resolve();
+		await new Promise((resolve) => setImmediate(resolve));
+		await coordinator.drain();
+		assert.match(String(db.prepare("SELECT text FROM messages WHERE message_id=?").get(sent)?.text), /已选择/);
+		assert.equal(groupMessage(db, CHAT, sent), null);
 		const now = Date.parse("2026-11-14T08:30:00Z");
 		assert.deepEqual(parseSchedule("15m", now), { next: now + 15 * 60_000, once: true });
 		assert.deepEqual(parseSchedule("0 9 * * *", now), {

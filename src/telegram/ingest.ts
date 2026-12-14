@@ -113,7 +113,7 @@ function insertMessage(db: Database, m: CanonicalMessage): IngestResult {
 	return { kind: "inserted", chatId: m.chat_id, messageId: m.message_id };
 }
 
-function editMessage(db: Database, m: CanonicalMessage): IngestResult {
+function editMessage(db: Database, m: CanonicalMessage, ordered = false): IngestResult {
 	const existing = db
 		.prepare(
 			"SELECT text, caption, entities, rich_message, date, edit_date FROM messages WHERE chat_id = ? AND message_id = ?",
@@ -130,7 +130,11 @@ function editMessage(db: Database, m: CanonicalMessage): IngestResult {
 		// edit arrived for a message we never saw (started mid-history): store as new
 		return insertMessage(db, m);
 	}
-	if (existing.edit_date != null && m.edit_date != null && m.edit_date <= existing.edit_date) {
+	if (
+		existing.edit_date != null &&
+		m.edit_date != null &&
+		(m.edit_date < existing.edit_date || (m.edit_date === existing.edit_date && (!ordered || existing.text === m.text)))
+	) {
 		return { kind: "duplicate", chatId: m.chat_id, messageId: m.message_id };
 	}
 	// revision history: keep the superseded version, keyed by *its own* time — the original
@@ -169,7 +173,7 @@ function editMessage(db: Database, m: CanonicalMessage): IngestResult {
 /** Persist a known control-menu edit through the same canonical/revision path as Telegram edits. */
 export function persistEditedControlMessage(db: Database, raw: Record<string, unknown>): void {
 	const canonical = normalizeMessage(raw, typeof raw.edit_date === "number" ? raw.edit_date : null);
-	atomic(db, () => editMessage(db, canonical));
+	atomic(db, () => editMessage(db, canonical, true));
 }
 
 /** Insert a message we just sent via Bot API (send tool). Dedupes against the later poller echo. */

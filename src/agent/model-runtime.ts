@@ -66,21 +66,25 @@ export function assertBotModelConfigured(bot: PiModelSelection, runtime: Configu
 	if (!runtime.hasConfiguredAuth(bot.provider)) fail("unauthenticated_provider");
 }
 
+export function chatModelIssue(runtime: ConfigurableModelRuntime, provider: string, id: string, hybrid: boolean) {
+	const model = runtime.getModel(provider, id);
+	if (!model) return "unknown_model";
+	if (!runtime.hasConfiguredAuth(provider)) return "unauthenticated_provider";
+	if (model.contextWindow <= MIN_COMPACTION_RESERVE) return "context_window_too_small";
+	if (hybrid && !model.input.includes("image")) return "image_input_unsupported";
+	return null;
+}
+
 /**
  * Single preflight shared by the daemon, check-config, and configure: validates the chat model,
  * compaction model, decider classifier, and semantic embedding provider against Pi's catalog/auth.
  */
 export function preflightBotModels(config: AppConfig, runtime: ModelRuntime): { decider: Decider | null } {
 	const { bot } = config;
-	assertBotModelConfigured(
-		{ provider: bot.provider, model: bot.model, thinkingLevel: bot.reasoningEffort, purpose: "bot" },
-		runtime,
-	);
-	const chat = runtime.getModel(bot.provider, bot.model)!;
-	if (chat.contextWindow <= MIN_COMPACTION_RESERVE)
-		throw new PiModelConfigurationError("context_window_too_small", bot.provider, bot.model, "bot");
-	if (config.media.mode === "hybrid" && !chat.input.includes("image"))
-		throw new PiModelConfigurationError("image_input_unsupported", bot.provider, bot.model, "bot");
+	const issue = chatModelIssue(runtime, bot.provider, bot.model, config.media.mode === "hybrid");
+	if (issue) throw new PiModelConfigurationError(issue, bot.provider, bot.model, "bot");
+	if (!getSupportedThinkingLevels(runtime.getModel(bot.provider, bot.model)!).includes(bot.reasoningEffort))
+		throw new PiModelConfigurationError("unsupported_reasoning_effort", bot.provider, bot.model, "bot");
 	if (bot.compactionModel) {
 		assertBotModelConfigured({ ...bot.compactionModel, purpose: "compaction" }, runtime);
 		const summary = runtime.getModel(bot.compactionModel.provider, bot.compactionModel.model)!;
@@ -142,7 +146,7 @@ export async function createSharedModelRuntime(
 			(provider) => registered.has(provider),
 		);
 		if (selectedExtensionProviders.length > 0) {
-			await runtime.refresh({ allowNetwork: true, providers: selectedExtensionProviders });
+			await runtime.refresh({ providers: selectedExtensionProviders });
 		}
 	} catch {
 		// Provider extensions can throw credential-bearing text; expose only the fixed category.
@@ -150,6 +154,21 @@ export async function createSharedModelRuntime(
 	}
 	for (const bot of bots) assertBotModelConfigured(bot, runtime);
 	return runtime;
+}
+
+/** Refresh a separate catalog. Pi mutates even on malformed models.json or provider errors. */
+export async function refreshCatalog(
+	runtime: ModelRuntime,
+	signal: AbortSignal,
+	providers = runtime
+		.getProviders()
+		.map((p) => p.id)
+		.filter((id) => runtime.hasConfiguredAuth(id)),
+) {
+	signal.throwIfAborted();
+	const result = await runtime.refresh({ providers, force: true, signal });
+	signal.throwIfAborted();
+	if (result.aborted || result.errors.size || runtime.getError()) throw new Error("model_refresh_failed");
 }
 
 export type PiAuthSource = "stored" | "environment" | "configured";

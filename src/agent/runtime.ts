@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { estimateContextTokens, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { clampThinkingLevel, contentText } from "@earendil-works/pi-ai";
+import { chatModelIssue, createInstalledPiModelRuntime, preflightBotModels, refreshCatalog } from "./model-runtime.ts";
+import { createPiVisionExecutor } from "../media/vision.ts";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
 	AgentDoc,
@@ -150,7 +152,7 @@ export class BotRuntime {
 		private readonly db: Database,
 		readonly bot: BotConfig,
 		private readonly config: AppConfig,
-		private readonly models: ModelRuntime,
+		private models: ModelRuntime,
 		private readonly deps: {
 			api: BotApi;
 			decider: Decider | null;
@@ -248,14 +250,15 @@ export class BotRuntime {
 		this.harness = await Harness.open(
 			await openNodeSqliteStorage(join(directory, "agent.sqlite")),
 			{
-				models: guardModels(this.models, () => ({
-					timeoutMs: this.bot.providerTimeoutMs,
-					mainModel: { provider: this.bot.provider, id: this.bot.model },
-					contextWindow: this.contextWindow(),
-					summaryModel: this.bot.compactionModel
-						? this.models.getModel(this.bot.compactionModel.provider, this.bot.compactionModel.model)
-						: undefined,
-				})),
+				models: () =>
+					guardModels(this.models, () => ({
+						timeoutMs: this.bot.providerTimeoutMs,
+						mainModel: { provider: this.bot.provider, id: this.bot.model },
+						contextWindow: this.contextWindow(),
+						summaryModel: this.bot.compactionModel
+							? this.models.getModel(this.bot.compactionModel.provider, this.bot.compactionModel.model)
+							: undefined,
+					})),
 				registry,
 				env: () => this.workBox?.env,
 				settings: () => ({
@@ -757,22 +760,37 @@ export class BotRuntime {
 		}
 	}
 
+	get catalog() {
+		return this.models;
+	}
+	async refreshModels(signal: AbortSignal) {
+		const candidate = await createInstalledPiModelRuntime({ cwd: this.config.configDir });
+		try {
+			await refreshCatalog(candidate, signal);
+			const { decider } = preflightBotModels(this.config, candidate);
+			if (this.stopping || this.changing) throw new Error("busy");
+			signal.throwIfAborted();
+			const previous = this.models;
+			this.models = candidate;
+			this.deps.decider = decider;
+			if (this.deps.visionExecutor) this.deps.visionExecutor = createPiVisionExecutor(candidate, this.bot);
+			await previous.settleCredentialWrites().catch(() => {});
+		} catch (error) {
+			await candidate.settleCredentialWrites().catch(() => {});
+			throw error;
+		}
+	}
+
 	async changeModelForControl(
 		provider: string,
 		modelId: string,
-		persist: (selection: ModelControlSelection) => { finalize(): void; rollback(): void },
+		persist: (selection: ModelControlSelection) => { rollback(): void },
 	): Promise<ModelControlResult> {
 		if (this.stopping) return { ok: false, code: "stopping" };
 		if (this.changing) return { ok: false, code: "busy" };
-		const model = this.models.getModel(provider, modelId);
-		if (!model) return { ok: false, code: "unknown_model" };
-		if (model.contextWindow <= MIN_COMPACTION_RESERVE) return { ok: false, code: "context_window_too_small" };
-		if (!this.models.hasConfiguredAuth(provider)) return { ok: false, code: "unauthenticated_provider" };
-		if (this.config.media.mode === "hybrid" && !model.input.includes("image"))
-			return { ok: false, code: "image_input_unsupported" };
-		if (provider === this.bot.provider && modelId === this.bot.model) {
-			return { ok: true, epoch: (await this.state())!.epoch, reasoningEffort: this.bot.reasoningEffort };
-		}
+		const issue = chatModelIssue(this.models, provider, modelId, this.config.media.mode === "hybrid");
+		if (issue) return { ok: false, code: issue };
+		const model = this.models.getModel(provider, modelId)!;
 		const selection = {
 			provider,
 			model: modelId,
@@ -784,8 +802,10 @@ export class BotRuntime {
 			const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
 			if (live?.run || live?.compactions?.length || (await this.tasksBusy())) return { ok: false, code: "busy" };
 			write = persist(selection);
-			const epoch = await this.configureModel(selection, "switch");
-			write.finalize();
+			const epoch =
+				provider === this.bot.provider && modelId === this.bot.model
+					? (await this.state())!.epoch
+					: await this.configureModel(selection, "switch");
 			Object.assign(this.bot, selection);
 			return { ok: true, epoch, reasoningEffort: selection.reasoningEffort };
 		} catch {
