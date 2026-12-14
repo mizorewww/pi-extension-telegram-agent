@@ -1,5 +1,5 @@
 import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import type { Database } from "../db/db.ts";
+import { transaction, type Database } from "../db/db.ts";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type {
 	ManualCompactResult,
@@ -27,14 +27,9 @@ import {
 	type TelegramControlCommandToken,
 	USAGE_TEXT,
 } from "./control-parse.ts";
-import { persistEditedControlMessage } from "./ingest.ts";
+import { insertSentMessage, persistEditedControlMessage } from "./ingest.ts";
 import { modelMenuKey, renderModelMenu } from "./model-menu.ts";
-import {
-	classifyTelegramCreateFailure,
-	localFailureCategory,
-	sendTextAndPersist,
-	SentMessagePersistenceError,
-} from "./send.ts";
+import { classifyTelegramCreateFailure, localFailureCategory } from "./send.ts";
 
 export {
 	type ControlSender,
@@ -324,31 +319,17 @@ export class TelegramControlCoordinator {
 				return;
 			}
 			operation = "reply";
-			const { canonical } = await sendTextAndPersist(
-				this.db,
-				this.api,
-				result.chatId,
-				result.text,
-				result.replyToMessageId,
-				result.replyMarkup,
-			);
-			try {
-				this.commands.consumeReply(canonical.chat_id, canonical.message_id);
-				if (command.action.kind === "model" && result.replyMarkup) this.sync(canonical.chat_id, canonical.message_id);
-			} catch (error) {
-				log.warn("telegram_control", "operation_failed", {
-					operation: "reply_marker",
-					message_id: canonical.message_id,
-					category: localFailureCategory(error),
-				});
-			}
+			const raw = await this.api.sendMessage(result.chatId, result.text, result.replyToMessageId, result.replyMarkup);
+			operation = "reply_marker";
+			const sent = transaction(this.db, () => {
+				const row = insertSentMessage(this.db, raw);
+				this.commands.consumeReply(row.chat_id, row.message_id);
+				return row;
+			});
+			if (command.action.kind === "model" && result.replyMarkup) this.sync(sent.chat_id, sent.message_id);
 		} catch (error) {
 			const category =
-				error instanceof SentMessagePersistenceError
-					? localFailureCategory(error.cause)
-					: operation === "reply"
-						? classifyTelegramCreateFailure(error).category
-						: "local_failure";
+				operation === "reply" ? classifyTelegramCreateFailure(error).category : localFailureCategory(error);
 			log.warn("telegram_control", "operation_failed", { operation, message_id: command.messageId, category });
 			if (operation === "command" && command.callbackQueryId) {
 				await this.api.answerCallbackQuery(command.callbackQueryId, "操作失败，请稍后重试。").catch(() => {});

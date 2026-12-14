@@ -1,40 +1,6 @@
-// Shared Telegram send -> canonical DB transaction used by agent tools and operator IPC.
-
-import type { DatabaseSync as Database } from "node:sqlite";
-import { TelegramApiError, type InlineKeyboardMarkup } from "./api.ts";
-import { insertSentMessage } from "./ingest.ts";
+import type { BotApi } from "./api.ts";
+import { TelegramApiError } from "./api.ts";
 import { formatTelegramMarkdown, TelegramMarkdownError } from "./markdown.ts";
-import type { CanonicalMessage } from "./normalize.ts";
-
-export interface TextSendApi {
-	sendMessage(
-		chatId: number,
-		text: string,
-		replyToMessageId?: number,
-		replyMarkup?: InlineKeyboardMarkup,
-	): Promise<Record<string, unknown>>;
-}
-
-export interface MarkdownTextSendApi extends TextSendApi {
-	sendMessageWithHtml(chatId: number, html: string, replyToMessageId?: number): Promise<Record<string, unknown>>;
-}
-
-export interface RichTextSendApi {
-	sendRichMessage(chatId: number, markdown: string, replyToMessageId?: number): Promise<Record<string, unknown>>;
-}
-
-export type SentMessageTransport = "plain" | "formatted" | "plain_fallback" | "rich" | "sticker" | "file";
-
-export class SentMessagePersistenceError extends Error {
-	constructor(
-		public readonly cause: unknown,
-		public readonly raw: Record<string, unknown>,
-		public readonly transport: SentMessageTransport,
-	) {
-		super("Telegram accepted the message but canonical persistence failed");
-		this.name = "SentMessagePersistenceError";
-	}
-}
 
 function isSqliteBusy(error: unknown): boolean {
 	const value = error as { code?: unknown; errno?: unknown; message?: unknown } | null;
@@ -85,31 +51,6 @@ export function classifyTelegramCreateFailure(error: unknown): TelegramCreateFai
 	return { outcome: "unknown", category: "network_error" };
 }
 
-/** Persist only the local projection; callers must never wrap this in a Telegram retry. */
-export function persistSentMessage(
-	db: Database,
-	raw: Record<string, unknown>,
-	transport: SentMessageTransport,
-): CanonicalMessage {
-	try {
-		return insertSentMessage(db, raw);
-	} catch (error) {
-		throw new SentMessagePersistenceError(error, raw, transport);
-	}
-}
-
-export async function sendTextAndPersist(
-	db: Database,
-	api: TextSendApi,
-	chatId: number,
-	text: string,
-	replyToMessageId?: number,
-	replyMarkup?: InlineKeyboardMarkup,
-): Promise<{ raw: Record<string, unknown>; canonical: CanonicalMessage }> {
-	const raw = await api.sendMessage(chatId, text, replyToMessageId, replyMarkup);
-	return { raw, canonical: persistSentMessage(db, raw, "plain") };
-}
-
 const PARSE_REJECTIONS = ["can't parse", "cannot parse", "failed to parse", "parse error"];
 const FORMAT_REJECTIONS = [
 	...PARSE_REJECTIONS,
@@ -126,17 +67,7 @@ function isFormatRejection(error: unknown, phrases: readonly string[]): error is
 }
 
 /** Agent Markdown send with one plain fallback only after a definite HTML parse rejection. */
-export async function sendMarkdownTextAndPersist(
-	db: Database,
-	api: MarkdownTextSendApi,
-	chatId: number,
-	markdown: string,
-	replyToMessageId?: number,
-): Promise<{
-	raw: Record<string, unknown>;
-	canonical: CanonicalMessage;
-	transport: "formatted" | "plain_fallback";
-}> {
+export async function sendMarkdown(api: BotApi, chatId: number, markdown: string, replyToMessageId?: number) {
 	const formatted = formatTelegramMarkdown(markdown);
 	let raw: Record<string, unknown>;
 	let transport: "formatted" | "plain_fallback" = "formatted";
@@ -147,17 +78,5 @@ export async function sendMarkdownTextAndPersist(
 		transport = "plain_fallback";
 		raw = await api.sendMessage(chatId, formatted.text, replyToMessageId);
 	}
-	return { raw, canonical: persistSentMessage(db, raw, transport), transport };
-}
-
-/** Rich Markdown has no local grammar or fallback: a parse rejection goes back to the model. */
-export async function sendRichMarkdownAndPersist(
-	db: Database,
-	api: RichTextSendApi,
-	chatId: number,
-	markdown: string,
-	replyToMessageId?: number,
-): Promise<{ raw: Record<string, unknown>; canonical: CanonicalMessage }> {
-	const raw = await api.sendRichMessage(chatId, markdown, replyToMessageId);
-	return { raw, canonical: persistSentMessage(db, raw, "rich") };
+	return { raw, transport };
 }

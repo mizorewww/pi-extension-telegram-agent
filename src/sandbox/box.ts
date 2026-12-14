@@ -1,9 +1,7 @@
 // Rootless Docker owns isolation; Pi owns file access, shell execution and cancellation.
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { getOrThrow, type ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { Connection, RemoteExecutionEnv } from "@earendil-works/pi-env";
@@ -23,8 +21,6 @@ export interface BoxConfig {
 export interface DockerResult {
 	code: number;
 	stdout: Uint8Array;
-	stderr: string;
-	timedOut: boolean;
 }
 export type DockerRunner = (
 	args: readonly string[],
@@ -43,12 +39,10 @@ export const runDocker: DockerRunner = (args, options) =>
 				timeout: options.timeoutMs,
 				maxBuffer: BOX_OUTPUT_MAX_BYTES,
 			},
-			(error, stdout, stderr) =>
+			(error, stdout) =>
 				resolve({
 					code: error ? (typeof error.code === "number" ? error.code : -1) : 0,
 					stdout,
-					stderr: stderr.toString(),
-					timedOut: error?.killed ?? false,
 				}),
 		);
 	});
@@ -215,7 +209,7 @@ export class WorkBox {
 		getOrThrow(await this.env.writeFile(target, bytes, BACKGROUND_CONTEXT));
 		return target;
 	}
-	async copyOut(path: string, maxBytes: number): Promise<{ hostPath: string; size: number; cleanup: () => void }> {
+	async copyOut(path: string, maxBytes: number): Promise<{ name: string; bytes: Uint8Array }> {
 		const context = BACKGROUND_CONTEXT;
 		const real = normalizeBoxPath(getOrThrow(await this.env.canonicalPath(normalizeBoxPath(path), context)));
 		const reader = getOrThrow(await this.env.openBinaryReader(real, { noFollow: true }, context));
@@ -224,16 +218,7 @@ export class WorkBox {
 			if (info.kind !== "file" || info.size > maxBytes) throw new BoxError("attachment must be a bounded regular file");
 			const bytes = getOrThrow(await reader.read(0, maxBytes + 1, context));
 			if (bytes.length > maxBytes) throw new BoxError("file too large");
-			const dir = mkdtempSync(join(tmpdir(), "tg-box-out-"));
-			const cleanup = () => rmSync(dir, { recursive: true, force: true });
-			try {
-				const hostPath = join(dir, basename(real));
-				writeFileSync(hostPath, bytes, { mode: 0o600 });
-				return { hostPath, size: bytes.length, cleanup };
-			} catch (error) {
-				cleanup();
-				throw error;
-			}
+			return { name: basename(real), bytes };
 		} finally {
 			await reader.close(context);
 		}

@@ -5,8 +5,7 @@ import { groupMessage } from "../db/message-events.ts";
 import { fileIdFor } from "../media/local-cache.ts";
 import { log } from "../observability/log.ts";
 import { BoxError, type WorkBox } from "../sandbox/box.ts";
-import { readFileSync } from "node:fs";
-import { basename } from "node:path";
+import { insertSentMessage } from "../telegram/ingest.ts";
 import {
 	degradedSendResult,
 	successfulSendResult,
@@ -15,14 +14,7 @@ import {
 	type SendFile,
 	type SendParams,
 } from "./tools.ts";
-import {
-	classifyTelegramCreateFailure,
-	localFailureCategory,
-	persistSentMessage,
-	sendMarkdownTextAndPersist,
-	sendRichMarkdownAndPersist,
-	SentMessagePersistenceError,
-} from "../telegram/send.ts";
+import { classifyTelegramCreateFailure, localFailureCategory, sendMarkdown } from "../telegram/send.ts";
 
 interface AgentSendContext {
 	db: Database;
@@ -66,17 +58,12 @@ async function prepareFiles(files: readonly SendFile[] | undefined, box: WorkBox
 		} catch (error) {
 			throw new Error(`file ${file.path}: ${error instanceof BoxError ? error.message : "copy failed"}`);
 		}
-		try {
-			const name = basename(copy.hostPath);
-			const bytes = new Uint8Array(readFileSync(copy.hostPath));
-			const photoCapable = PHOTO_EXTENSION.test(name) && copy.size <= PHOTO_MAX_BYTES;
-			if (file.as === "photo" && !photoCapable)
-				throw new Error(`file ${file.path}: photos must be jpg/png/webp up to 10 MB; use as: "document"`);
-			const asPhoto = file.as === "photo" || ((file.as ?? "auto") === "auto" && photoCapable);
-			(asPhoto ? prepared.photos : prepared.documents).push({ name, bytes });
-		} finally {
-			copy.cleanup();
-		}
+		const { name, bytes } = copy;
+		const photoCapable = PHOTO_EXTENSION.test(name) && bytes.byteLength <= PHOTO_MAX_BYTES;
+		if (file.as === "photo" && !photoCapable)
+			throw new Error(`file ${file.path}: photos must be jpg/png/webp up to 10 MB; use as: "document"`);
+		const asPhoto = file.as === "photo" || ((file.as ?? "auto") === "auto" && photoCapable);
+		(asPhoto ? prepared.photos : prepared.documents).push({ name, bytes });
 	}
 	return prepared;
 }
@@ -160,24 +147,27 @@ export async function executeAgentSend(requested: SendParams, context: AgentSend
 	const failures: SendFailure[] = [];
 	let reactedTo: number | null = null;
 
-	const committed = async (
+	const committed = (
 		component: SendFailure["failed_component"],
 		raw: Record<string, unknown>,
-		persistFailure: unknown,
+
 		eventKind?: string,
 	) => {
 		const messageId = raw.message_id as number;
 		sent.push(messageId);
-		if (persistFailure)
+		try {
+			insertSentMessage(context.db, raw);
+		} catch (persistFailure) {
 			failures.push({
 				failed_component: component,
 				failed_outcome: "committed",
 				stage: "canonical_persist",
 				category: localFailureCategory(persistFailure),
 			});
+		}
 		if (eventKind) log.info("agent", eventKind);
 	};
-	const finish = async (outcome: SendDegradedOutcome | null) => {
+	const finish = (outcome: SendDegradedOutcome | null) => {
 		if (outcome == null || sent.length > 0) log.info("agent", "send", { reacted: reactedTo != null });
 		if (outcome == null && failures.length === 0) {
 			log.info("agent_send", "committed", {
@@ -202,7 +192,7 @@ export async function executeAgentSend(requested: SendParams, context: AgentSend
 		return degradedSendResult({ sent: [...sent], outcome: degraded, ...primary });
 	};
 	/** Only a deterministic rejection before any commit may go back to the model as a retryable error. */
-	const createFailed = async (component: SendFailure["failed_component"], error: unknown) => {
+	const createFailed = (component: SendFailure["failed_component"], error: unknown) => {
 		const failure = classifyTelegramCreateFailure(error);
 		if (failure.outcome === "rejected" && sent.length === 0) {
 			throw error;
@@ -213,36 +203,19 @@ export async function executeAgentSend(requested: SendParams, context: AgentSend
 			stage: "telegram_create",
 			category: failure.category,
 		});
-		return await finish(sent.length > 0 ? "partial" : "unknown");
+		return finish(sent.length > 0 ? "partial" : "unknown");
 	};
 
-	if (params.message) {
+	if (params.message || params.rich) {
 		try {
-			const { raw, transport } = await sendMarkdownTextAndPersist(
-				context.db,
-				context.api,
-				chatId,
-				params.message,
-				params.reply_to,
-			);
-			await committed("message", raw, null, transport === "formatted" ? "markdown_sent" : "plain_fallback");
+			if (params.rich)
+				committed("message", await context.api.sendRichMessage(chatId, params.rich, params.reply_to), "rich_sent");
+			else {
+				const { raw, transport } = await sendMarkdown(context.api, chatId, params.message!, params.reply_to);
+				committed("message", raw, transport === "formatted" ? "markdown_sent" : "plain_fallback");
+			}
 		} catch (error) {
-			if (!(error instanceof SentMessagePersistenceError)) return await createFailed("message", error);
-			await committed(
-				"message",
-				error.raw,
-				error.cause,
-				error.transport === "formatted" ? "markdown_sent" : "plain_fallback",
-			);
-		}
-	}
-	if (params.rich) {
-		try {
-			const { raw } = await sendRichMarkdownAndPersist(context.db, context.api, chatId, params.rich, params.reply_to);
-			await committed("message", raw, null, "rich_sent");
-		} catch (error) {
-			if (!(error instanceof SentMessagePersistenceError)) return await createFailed("message", error);
-			await committed("message", error.raw, error.cause, "rich_sent");
+			return createFailed("message", error);
 		}
 	}
 	// Files follow the text; only the first created message carries the reply.
@@ -255,30 +228,18 @@ export async function executeAgentSend(requested: SendParams, context: AgentSend
 		try {
 			raws = await context.api.sendFiles(chatId, kind, group, sent.length === 0 ? params.reply_to : undefined);
 		} catch (error) {
-			return await createFailed("file", error);
+			return createFailed("file", error);
 		}
-		for (const raw of raws) {
-			try {
-				persistSentMessage(context.db, raw, "file");
-				await committed("file", raw, null, "file_sent");
-			} catch (error) {
-				await committed("file", raw, (error as SentMessagePersistenceError).cause, "file_sent");
-			}
-		}
+		for (const raw of raws) committed("file", raw, "file_sent");
 	}
 	if (stickerFileId) {
 		let raw: Record<string, unknown>;
 		try {
 			raw = await context.api.sendSticker(chatId, stickerFileId, params.reply_to);
 		} catch (error) {
-			return await createFailed("sticker", error);
+			return createFailed("sticker", error);
 		}
-		try {
-			persistSentMessage(context.db, raw, "sticker");
-			await committed("sticker", raw, null);
-		} catch (error) {
-			await committed("sticker", raw, (error as SentMessagePersistenceError).cause);
-		}
+		committed("sticker", raw);
 	}
 	// The reaction is best-effort decoration on the replied message. After a commit its failure
 	// is recorded but never downgrades the delivered message; a reaction-only failure goes back
@@ -299,5 +260,5 @@ export async function executeAgentSend(requested: SendParams, context: AgentSend
 			});
 		}
 	}
-	return await finish(null);
+	return finish(null);
 }
