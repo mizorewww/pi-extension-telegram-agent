@@ -33,7 +33,7 @@ curl -fsSL https://github.com/mizorewww/pi-extension-telegram-agent/releases/lat
 
 Pi Telegram Agent 把一个带有人设的 AI 成员放进 Telegram 群，一次部署对应一个 bot。群友通过 @、回复或名称邀请 bot 回应；其余消息交给一个小型 Pi classifier 判断模型决定要不要接话，它只读最近几行消息（支持图片输入的分类器还会看最近的媒体），不进入 bot 的上下文；没有配置判断模型时人类消息每条都接，其他 bot 消息默认不接以避免互聊循环。
 
-判断模型可配置任意已认证的 Pi classifier，例如 `openrouter/google/gemini-decision-1` 或 `openrouter/~perplexity/pplx-decider-latest`（Pi 1.7.0 的 `models.json` 不能新增 classifier，只能用 Pi 目录里已有的 id）。标注好的判断示例属于部署数据，不进代码库：把 markdown 文件放进配置目录，用 `decider.examples_path` 指向它，仓库已在 `.gitignore` 忽略 `decider-examples*.md`。[示例 gist](https://gist.github.com/mizorewww/1dc8c6d7f2e5e563e79ed910c009bae9) 里有一套为 pplx-decider 调过的示例；在真实群聊上实测，Gemini 不带示例效果最好。
+判断模型可配置任意已认证的 Pi classifier，例如 `openrouter/google/gemini-decision-1` 或 `openrouter/~perplexity/pplx-decider-latest`（使用 Pi 目录里已有的 classifier id）。标注好的判断示例属于部署数据，不进代码库：把 markdown 文件放进配置目录，用 `decider.examples_path` 指向它，仓库已在 `.gitignore` 忽略 `decider-examples*.md`。[示例 gist](https://gist.github.com/mizorewww/1dc8c6d7f2e5e563e79ed910c009bae9) 里有一套为 pplx-decider 调过的示例；在真实群聊上实测，Gemini 不带示例效果最好。
 
 | 能力 | 使用方式 |
 |---|---|
@@ -44,7 +44,7 @@ Pi Telegram Agent 把一个带有人设的 AI 成员放进 Telegram 群，一次
 | 编程工作区 | Pi 原生 `read`、`write`、`edit`、`bash` 在隔离容器中处理文件与数据 |
 | 后台研究 | `task` 运行工作流，`job` 执行脚本，结果回到发起对话 |
 
-Pi 1.7.0 负责会话、持久化、队列、压缩、工具执行和任务恢复。Telegram 适配层负责群聊路由、媒体、公开发送与管理员操作。上下文压缩默认使用聊天模型（可通过 `compaction_model` 指定其他已认证模型），hybrid 媒体描述使用当前聊天模型。
+Pi Durable 负责会话、持久化、队列、压缩、工具执行和任务恢复。Telegram 适配层负责群聊路由、媒体、公开发送与管理员操作。上下文压缩默认使用聊天模型（可通过 `compaction_model` 指定其他已认证模型），hybrid 媒体描述使用当前聊天模型。
 
 ## 使用与维护
 

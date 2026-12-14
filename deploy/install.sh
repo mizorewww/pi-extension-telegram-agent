@@ -119,9 +119,9 @@ step 5 "验证配置与 Pi 认证" 15 as_service "$node" "$release/dist/scripts/
 build_workspace() {
 workspace=$(as_service "$node" --input-type=module - "$release/dist/src/config.js" <<'JS'
 import { pathToFileURL } from 'node:url';
-const { loadConfig } = await import(pathToFileURL(process.argv[2]));
+const { loadConfig, DEFAULT_BOX_IMAGE } = await import(pathToFileURL(process.argv[2]));
 const config = loadConfig();
-console.log([config.bot.tools.sandbox, config.sandbox?.dockerHost ?? '', config.sandbox?.image ?? ''].join('\n'));
+console.log([config.bot.tools.sandbox, config.sandbox?.dockerHost ?? '', config.sandbox?.image ?? '',DEFAULT_BOX_IMAGE].join('\n'));
 JS
 )
 mapfile -t workspace_options <<< "$workspace"
@@ -134,7 +134,7 @@ if ! id tgbox >/dev/null 2>&1; then
   useradd --system --create-home --home-dir /var/lib/tgbox --shell /usr/bin/nologin --gid tgbox tgbox
 fi
 chmod 0700 /var/lib/tgbox
-if ! runuser -u tgbox -- docker --host "$socket" info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then
+if ! runuser -u tgbox -- docker --host "$socket" info --format '{{json .SecurityOptions}}' 2>/dev/null | grep 'name=rootless' >/dev/null; then
   [[ $socket == unix:///run/tgbox/docker.sock ]] || { echo 'The selected Docker endpoint must already provide a rootless daemon accessible to tgbox.' >&2; return 1; }
   for command in dockerd-rootless.sh rootlesskit slirp4netns newuidmap newgidmap; do
     command -v "$command" >/dev/null || { echo "Rootless Docker prerequisite missing: $command" >&2; exit 1; }
@@ -169,16 +169,16 @@ UNIT
   systemctl --user -M tgbox@ daemon-reload
   systemctl --user -M tgbox@ enable --now docker
   for ((i=0;i<30;i++)); do
-    if runuser -u tgbox -- docker --host "$socket" info --format '{{json .SecurityOptions}}' 2>/dev/null | grep -q 'name=rootless'; then break; fi
+    if runuser -u tgbox -- docker --host "$socket" info --format '{{json .SecurityOptions}}' 2>/dev/null | grep 'name=rootless' >/dev/null; then break; fi
     sleep 1
   done
 fi
-runuser -u tgbox -- docker --host "$socket" info --format '{{json .SecurityOptions}}' | grep -q 'name=rootless'
+runuser -u tgbox -- docker --host "$socket" info --format '{{json .SecurityOptions}}' | grep 'name=rootless' >/dev/null
 # Build the release image; custom images are supplied by the operator.
-if [[ $workspace_image == tg-box:5 ]]; then
+if [[ $workspace_image == "${workspace_options[3]}" ]]; then
   runuser -u tgbox -- docker --host "$socket" build -t "$workspace_image" "$release/deploy/box"
 fi
-as_service docker --host "$socket" info --format '{{json .SecurityOptions}}' | grep -q 'name=rootless'
+as_service docker --host "$socket" info --format '{{json .SecurityOptions}}' | grep 'name=rootless' >/dev/null
 as_service docker --host "$socket" image inspect "$workspace_image" >/dev/null
 }
 step 6 "准备工作区环境" 120 build_workspace
