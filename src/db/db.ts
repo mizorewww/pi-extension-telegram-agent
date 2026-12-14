@@ -3,6 +3,7 @@
 import { mkdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync as Database } from "node:sqlite";
+import type { MessageRow } from "../agent/serialize.ts";
 
 export { DatabaseSync as Database } from "node:sqlite";
 
@@ -45,4 +46,37 @@ export function setDaemonState(db: Database, key: string, value: string): void {
 	db.prepare(
 		"INSERT INTO daemon_state (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
 	).run(key, value);
+}
+
+/** One real message of the group; control commands and their replies do not count. */
+export function groupMessage(db: Database, chatId: number, messageId: number): MessageRow | null {
+	const row = db
+		.prepare(
+			`SELECT m.* FROM messages m
+			  WHERE m.chat_id = ? AND m.message_id = ?
+			    AND NOT EXISTS (SELECT 1 FROM telegram_control_messages c
+			                     WHERE c.chat_id = m.chat_id AND c.message_id = m.message_id)`,
+		)
+		.get(chatId, messageId) as unknown as MessageRow | undefined;
+	return row ?? null;
+}
+
+/** Recent real messages of the group in chronological order, excluding control messages. */
+export function recentGroupMessages(
+	db: Database,
+	chatId: number,
+	limit: number,
+	beforeOrAtId = Number.MAX_SAFE_INTEGER,
+): MessageRow[] {
+	if (limit <= 0) return [];
+	const rows = db
+		.prepare(
+			`SELECT m.* FROM messages m
+			  WHERE m.chat_id = ? AND m.message_id <= ?
+			    AND NOT EXISTS (SELECT 1 FROM telegram_control_messages c
+			                     WHERE c.chat_id = m.chat_id AND c.message_id = m.message_id)
+			  ORDER BY m.message_id DESC LIMIT ?`,
+		)
+		.all(chatId, beforeOrAtId, limit) as unknown as MessageRow[];
+	return rows.reverse();
 }

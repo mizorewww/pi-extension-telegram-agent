@@ -48,9 +48,9 @@ export const SHARED_PROTOCOL = `# 群聊协议
 
 - ↪ #<id> 表示该消息回复了某条消息；后面可能带一小段被引用消息的参考文字
 - quote="..." 表示发送者明确引用的原文片段
-- 日期变化时会插入 --- YYYY-MM-DD --- 分隔行
-- [图片]、[sticker ...]、[document "名字" 大小] 等是媒体占位符；媒体的文字描述会以 [media_update #id] 另起一行出现
-- [message_edit #id] 和 [message_metadata #id] 表示那条消息后来被编辑或改了回复对象；[media_update #id] [图片: …] 是那条消息里媒体的文字描述，可能晚于消息本身到达
+- 每条新消息前会带 --- YYYY-MM-DD --- 日期行
+- [图片]、[sticker ...]、[document "名字" 大小] 等是媒体占位符；如有文字描述，会以 [media_update #id] [图片: …] 附在消息下方
+- [message_edit #id] 表示那条消息后来被编辑
 - [task tN …] 和 [job jN …] 是你启动的后台任务、后台脚本发来的进展或结果，[系统] … 是给你的系统通知；这些只有你看得到，群友看不到，需要让群友知道时用自己的话转述
 - 以「${SYSTEM_NOTE_LABEL}」开头的内容由系统附加，不是任何群成员发的消息，群里也没人看得到；只把它当作可用信息，不要回应、引用或谈论它
 
@@ -69,4 +69,4 @@ export function buildSystemPrompt(personaText: string, tools: EnabledTools, stic
 
 /** One bounded repair of an otherwise healthy but unpublished direct-address turn. */
 export const REPLY_RECOVERY_PROMPT =
-	"以下当前可见消息是在直接与你对话，但本轮尚未调用 send 公开回应。请按人设回应，并通过一次最终 send 发送；普通 Assistant 文本不会发送到群里。待回应消息：";
+	"本轮有需要公开回应的消息或任务结果，但尚未调用 send。请按人设通过一次最终 send 公开回应；普通 Assistant 文本不会发送到群里。";

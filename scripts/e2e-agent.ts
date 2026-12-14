@@ -2,8 +2,7 @@
 import { parseArgs } from "node:util";
 import { spawnSync } from "node:child_process";
 import { loadConfig } from "../src/config.ts";
-import { openDb } from "../src/db/db.ts";
-import { groupMessage } from "../src/db/message-events.ts";
+import { groupMessage, openDb } from "../src/db/db.ts";
 import { BotApi } from "../src/telegram/api.ts";
 import { inspectVideoTranscoder } from "../src/media/video-frames.ts";
 import { BotRuntime } from "../src/agent/runtime.ts";
@@ -47,7 +46,7 @@ try {
 	const latest = db
 		.prepare("SELECT COALESCE(MAX(message_id), 0) AS id FROM messages WHERE chat_id = ?")
 		.get(config.groupChatId) as { id: number };
-	await runtime.trigger("direct", { chatId: config.groupChatId, messageId });
+	await runtime.admitTelegram({ updateId: -messageId, kind: "inserted", row, direct: "mention" });
 	const deadline = Date.now() + 120_000;
 	let sent = false;
 	while (Date.now() < deadline && !sent) {

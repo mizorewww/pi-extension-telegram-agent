@@ -1,71 +1,62 @@
-// Telegram admission and delivery policy. Pi owns sessions, queues, runs, tools and recovery.
-import { readFileSync, mkdirSync } from "node:fs";
+// Telegram-to-Pi adapter. Pi owns sessions, queues, runs, tools, compaction and recovery.
+import { mkdirSync, readFileSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
-import { estimateContextTokens, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { clampThinkingLevel, contentText } from "@earendil-works/pi-ai";
-import {
-	classifyPiProviderFailure,
-	chatModelIssue,
-	createInstalledPiModelRuntime,
-	preflightBotModels,
-	refreshCatalog,
-} from "./model-runtime.ts";
-import { createPiVisionExecutor } from "../media/vision.ts";
+import { estimateContextTokens, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
 	AgentDoc,
-	ResetEntry,
 	CompactionTask,
-	Harness,
 	configure,
 	createRegistry,
 	defineDoc,
 	defineExtension,
 	GenerationTask,
+	Harness,
 	hook,
-	InboxDoc,
 	LiveDoc,
-	type Tx,
+	ResetEntry,
 	type Conversation,
 	type EntryRecord,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { type AppConfig, type BotConfig, MIN_COMPACTION_RESERVE } from "../config.ts";
-import type { Database } from "../db/db.ts";
+import { groupMessage, recentGroupMessages, type Database } from "../db/db.ts";
+import { isVisionMedia } from "../media/local-cache.ts";
+import { prepareMediaImages } from "../media/prepare-images.ts";
 import {
-	groupMessage,
-	listRecentMessageEvents,
-	messageEventHighWater,
-	appendNoteEvent,
-	type MessageEvent,
-} from "../db/message-events.ts";
-import {
+	batchStickerCandidates,
 	ensureStickerCatalog,
+	projectStickerNotes,
 	stickerCatalogSnapshot,
 	type StickerCatalogSnapshot,
-	batchStickerCandidates,
-	projectStickerNotes,
 } from "../media/sticker-catalog.ts";
-import { prepareMediaImages } from "../media/prepare-images.ts";
-import { ensureVision, type VisionExecutor } from "../media/vision.ts";
+import { createPiVisionExecutor, ensureVision, type VisionExecutor } from "../media/vision.ts";
 import type { VisionScheduler } from "../media/vision-scheduler.ts";
-import type { SemanticIndex } from "../tools/semantic.ts";
 import { errorCategory, log } from "../observability/log.ts";
 import type { ContextComposition, RuntimeControlSnapshot } from "../observability/status.ts";
 import { WorkBox } from "../sandbox/box.ts";
 import type { TaskManager } from "../tasks/manager.ts";
 import { TelegramTypingLease } from "../telegram/activity.ts";
 import { type BotApi, groupReactionAllowlist } from "../telegram/api.ts";
+import type { SemanticIndex } from "../tools/semantic.ts";
 import { summarizeChat } from "./compaction.ts";
 import { describeCrons, removeCron, tickCrons, type CronJob } from "./cron.ts";
+import type { Decider, DeciderMedia, DeciderSlice } from "./decider.ts";
+import {
+	chatModelIssue,
+	classifyPiProviderFailure,
+	createInstalledPiModelRuntime,
+	preflightBotModels,
+	refreshCatalog,
+} from "./model-runtime.ts";
 import { buildSystemPrompt, REPLY_RECOVERY_PROMPT } from "./prompt.ts";
 import { guardModels } from "./provider-guard.ts";
-import { buildBotRuntimeTools } from "./runtime-tools.ts";
-import { boundedText, serializeMessageEvents, serializeMessageSegments, type MessageRow } from "./serialize.ts";
-import type { RoutingTrigger, TriggerResult, TriggerSource } from "./router.ts";
-import type { Decider, DeciderMedia, DeciderSlice } from "./decider.ts";
+import type { IncomingMessage, TriggerResult } from "./router.ts";
+import { buildBotRuntimeTools, SendCount } from "./runtime-tools.ts";
+import { boundedText, renderMediaUpdate, renderMessageEdit, renderMessages, type MessageRow } from "./serialize.ts";
 
 export type ModelControlSelection = Pick<BotConfig, "provider" | "model" | "reasoningEffort">;
 export type ModelControlResult =
@@ -73,13 +64,10 @@ export type ModelControlResult =
 	| {
 			ok: false;
 			code:
+				| NonNullable<ReturnType<typeof chatModelIssue>>
 				| "busy"
 				| "stopping"
 				| "unavailable"
-				| "unknown_model"
-				| "unauthenticated_provider"
-				| "image_input_unsupported"
-				| "context_window_too_small"
 				| "config_write_failed"
 				| "failed";
 	  };
@@ -90,65 +78,127 @@ export type ManualCompactResult =
 	| { ok: true; epoch: number; tokensBefore: number }
 	| { ok: false; code: "busy" | "stopping" | "unavailable" | "nothing_to_compact" | "failed" };
 
-// Only Telegram-specific state belongs here. Cursor means admitted to Pi, never "model saw it".
+// Only Telegram-specific session metadata belongs here; Pi owns transcript and queue state.
 export const TelegramState = defineDoc<{
-	admittedSeq: number;
 	epoch: number;
 	release: string;
-	pending: Record<string, string>;
-	taskSeen: number;
 	/** Frozen with the context so a later description backfill cannot change the system prompt. */
 	stickerCatalog: StickerCatalogSnapshot | null;
 }>({
 	kind: "telegram.state",
-	version: 1,
+	version: 2,
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
-	initial: () => ({ admittedSeq: 0, epoch: 1, release: "", pending: {}, taskSeen: 0, stickerCatalog: null }),
+	initial: () => ({ epoch: 1, release: "", stickerCatalog: null }),
+	migrate: (value) => {
+		const { epoch, release, stickerCatalog } = value;
+		const catalog =
+			stickerCatalog &&
+			typeof stickerCatalog === "object" &&
+			!Array.isArray(stickerCatalog) &&
+			typeof stickerCatalog.ids === "string" &&
+			typeof stickerCatalog.block === "string"
+				? { ids: stickerCatalog.ids, block: stickerCatalog.block }
+				: null;
+		return {
+			epoch: typeof epoch === "number" ? epoch : 1,
+			release: typeof release === "string" ? release : "",
+			stickerCatalog: catalog,
+		};
+	},
 	checkpointWhen: () => false,
 });
+
 const release: string = JSON.parse(readFileSync(findPackageJSON(".", import.meta.url)!, "utf8")).version;
-const MAX_INPUT_CHARS = 32_000;
 const MAX_MESSAGE_CHARS = 4_000;
-const MAX_PENDING = 64;
-/** Per decider field; the decider reads only recent lines, never the bot's context. */
+/** Per decider field; the decider reads only recent canonical lines, never the bot's context. */
 const DECIDER_SLICE_CHARS = 6_000;
-/** Newest media of the recent lines a multimodal decider sees, and how long it may wait for them. */
-const DECIDER_MAX_MEDIA = 4;
+const DECIDER_EARLIER_MESSAGES = 6;
 const DECIDER_MEDIA_WAIT_MS = 3_000;
-const total = (parts: ContextComposition) => parts.system + parts.tools + parts.summary + parts.messages;
-function pendingInput(pending: Record<string, string>, budget: number) {
-	let text = "";
-	const required: number[] = [];
-	const entries = Object.entries(pending);
-	for (const [id, value] of entries.slice(0, MAX_PENDING)) {
-		const addition = `${text ? "\n" : ""}${value}`;
-		if (text.length + addition.length > budget) break;
-		text += addition;
-		required.push(Number(id));
-	}
-	return { text, required };
-}
+/** Bounded wait for on-demand vision on turns that speak so slow vision never stalls the poller. */
+const VISION_WAIT_MS = 2_500;
+const RECENT_MEDIA_LOOKBACK = 6;
+const RECENT_MEDIA_WINDOW_SEC = 10 * 60;
+
 const metadata = (entry: EntryRecord) =>
-	entry.data as { messageId?: number; required?: number[]; phase?: string; stickerNote?: string } | undefined;
+	entry.data as { messageId?: number; direct?: boolean; phase?: string; stickerNote?: string } | undefined;
+
+async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | null> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		return await Promise.race([
+			work,
+			new Promise<null>((resolve) => {
+				timer = setTimeout(() => resolve(null), ms);
+			}),
+		]);
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+function parseVisionMedia(row: MessageRow): { kind: string; fileUniqueId: string } | null {
+	if (!row.media) return null;
+	const { kind, mime, file_unique_id } = JSON.parse(row.media) as {
+		kind?: unknown;
+		mime?: unknown;
+		file_unique_id?: unknown;
+	};
+	if (typeof kind !== "string" || typeof file_unique_id !== "string" || !file_unique_id) return null;
+	return isVisionMedia(kind, typeof mime === "string" ? mime : undefined)
+		? { kind, fileUniqueId: file_unique_id }
+		: null;
+}
+
+function cachedVision(db: Database, fileUniqueId: string): { described: boolean; text: string | null } {
+	const row = db.prepare("SELECT vision FROM media WHERE file_unique_id = ?").get(fileUniqueId) as
+		| { vision: string | null }
+		| undefined;
+	if (!row?.vision) return { described: false, text: null };
+	const text = (JSON.parse(row.vision) as { text?: string | null }).text?.trim() || null;
+	return { described: true, text };
+}
+
+/** Local breakdown by part, calibrated against Pi's context token estimate when plausible. */
+function contextComposition(entries: readonly EntryRecord[], estimated: number): ContextComposition {
+	const parts: ContextComposition = { system: 0, tools: 0, summary: 0, messages: 0 };
+	for (const entry of entries) {
+		for (const message of entry.model ?? []) {
+			const tokens = estimateMessageTokens(message);
+			if (message.role === "system") {
+				const tools =
+					(message.toolsAdded?.length ? estimateTextTokens(JSON.stringify(message.toolsAdded)) : 0) +
+					(message.toolsRemoved?.length ? estimateTextTokens(JSON.stringify(message.toolsRemoved)) : 0);
+				parts.tools += tools;
+				parts.system += Math.max(0, tokens - tools);
+			} else if (entry.kind === "pi.compaction") parts.summary += tokens;
+			else parts.messages += tokens;
+		}
+		const stickerNote = metadata(entry)?.stickerNote;
+		if (stickerNote) parts.messages += estimateTextTokens(stickerNote);
+	}
+	const raw = parts.system + parts.tools + parts.summary + parts.messages;
+	const ratio = raw > 0 ? estimated / raw : 1;
+	// Ignore proxies that report only uncached delta tokens (e.g. cacheRead=0 with <25% of context).
+	const scale = ratio >= 0.25 && ratio <= 4 ? ratio : 1;
+	return {
+		system: Math.round(parts.system * scale),
+		tools: Math.round(parts.tools * scale),
+		summary: Math.round(parts.summary * scale),
+		messages: Math.round(parts.messages * scale),
+	};
+}
 
 export class BotRuntime {
 	private harness!: Harness;
 	private conversation!: Conversation;
 	private tasks: TaskManager | null = null;
 	private persona = "";
-	/** Provider prompt tokens per locally estimated token, measured on the latest main request. */
-	private tokenScale: number | null = null;
-	private requestEstimate = 0;
 	private stopping = false;
 	private changing = false;
 	private completedAt = 0;
-	/** The newest ambient message still waiting for a decision. */
-	private ambientPending: RoutingTrigger | null = null;
-	private deciding = false;
 	private cronRunning: Promise<void> | null = null;
-	private cooldownTimer: ReturnType<typeof setTimeout> | null = null;
 	private cronTimer: ReturnType<typeof setInterval> | null = null;
 	private lastCompact: RuntimeControlSnapshot["lastCompact"] = null;
 	private reactions: ReadonlySet<string> | null = null;
@@ -193,11 +243,14 @@ export class BotRuntime {
 			conversation: () => this.conversation,
 			allowedReactions: () => this.reactions,
 			currentMessage: (_api, ctx) => this.currentMessage(ctx),
-			recordSend: (tx) => this.recordSend(tx),
 			resetBox: (reason) => this.resetBox(reason),
 		});
 		this.tasks = tools.tasks;
 		for (const extension of tools.extensions) registry.install(extension);
+		const finishTurn = () => {
+			this.typing.stop();
+			this.completedAt = Date.now();
+		};
 		registry.install(
 			defineExtension({
 				name: "telegram-policy",
@@ -206,23 +259,13 @@ export class BotRuntime {
 						beforeRequest: async (request, api, ctx) => {
 							if (api.conversationId !== this.conversation.id) return;
 							this.typing.start();
-							await this.admitTaskReplies(ctx);
-							const { entries } = await this.conversation.context(ctx);
-							this.requestEstimate = total(this.estimateComposition(entries));
-							return { messages: projectStickerNotes(request.messages, entries) };
+							return {
+								messages: projectStickerNotes(request.messages, (await this.conversation.context(ctx)).entries),
+							};
 						},
 						afterResponse: (message, api) => {
 							if (api.conversationId !== this.conversation.id) return;
-							if (message.stopReason === "error" || message.stopReason === "aborted") {
-								this.typing.stop();
-								this.completedAt = Date.now();
-								this.wakeAmbient();
-							} else if (this.requestEstimate > 0) {
-								const reported = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
-								const scale = reported / this.requestEstimate;
-								// Ignore proxies that report only uncached delta tokens (e.g. cacheRead=0 with <25% of context).
-								if (scale >= 0.25 && scale <= 4) this.tokenScale = scale;
-							}
+							if (message.stopReason === "error" || message.stopReason === "aborted") finishTurn();
 							log.info("agent", "response", {
 								...(message.stopReason === "error"
 									? { category: classifyPiProviderFailure(message.errorMessage) }
@@ -236,11 +279,7 @@ export class BotRuntime {
 						onYield: (_answer, api, ctx) =>
 							api.conversationId === this.conversation.id ? this.repairReply(ctx) : undefined,
 						afterRun: (_run, api) => {
-							if (api.conversationId === this.conversation.id) {
-								this.typing.stop();
-								this.completedAt = Date.now();
-								this.wakeAmbient();
-							}
+							if (api.conversationId === this.conversation.id) finishTurn();
 							return undefined;
 						},
 					}),
@@ -317,6 +356,16 @@ export class BotRuntime {
 	private state() {
 		return this.harness.snapshot(TelegramState, this.conversation.id, context);
 	}
+	private live() {
+		return this.harness.snapshot(LiveDoc, this.conversation.id, context);
+	}
+	private async active() {
+		const live = await this.live();
+		return Boolean(live?.run || live?.compactions?.length);
+	}
+	private mediaOptions() {
+		return { cacheDir: join(this.config.dataDir, "media"), videoTranscoder: this.deps.videoTranscoder };
+	}
 	private displayContextWindow() {
 		return Math.min(
 			this.models.getModel(this.bot.provider, this.bot.model)?.contextWindow ?? this.config.contextWindow,
@@ -326,6 +375,7 @@ export class BotRuntime {
 	private contextWindow() {
 		return Math.min(this.displayContextWindow(), this.bot.compactionThreshold + MIN_COMPACTION_RESERVE);
 	}
+
 	/** A release resets the transcript only. Keep Telegram delivery state and child tasks. */
 	private async configureModel(selection: ModelControlSelection, mode: "startup" | "switch" | "new"): Promise<number> {
 		const id = this.conversation.id;
@@ -345,7 +395,7 @@ export class BotRuntime {
 				agent.model?.provider !== selection.provider ||
 				agent.model.modelId !== selection.model ||
 				agent.thinkingLevel !== selection.reasoningEffort);
-		const epoch = await this.conversation.commit(async (tx) => {
+		return this.conversation.commit(async (tx) => {
 			if (restart) await this.conversation.admit(tx, { type: "write", entry: { kind: ResetEntry.kind, head: "self" } });
 			await configure(tx, id, {
 				model: { provider: selection.provider, modelId: selection.model },
@@ -354,387 +404,247 @@ export class BotRuntime {
 				cwd: "/work",
 			});
 			const state = await tx.doc(TelegramState, id);
-			if (!previous || mode === "new") state.admittedSeq = messageEventHighWater(this.db, this.config.groupChatId);
 			if (restart) state.epoch++;
-			if (mode === "new") state.pending = {};
 			state.release = release;
 			state.stickerCatalog = catalog;
 			return state.epoch;
 		}, context);
-		if (restart) this.tokenScale = null;
-		return epoch;
-	}
-	async admittedThrough(): Promise<number> {
-		return (await this.state())!.admittedSeq;
 	}
 
 	async samplingState(): Promise<RuntimeControlSnapshot["state"]> {
 		if (this.stopping) return "stopping";
-		const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
+		const live = await this.live();
 		if (this.changing || live?.run) return "busy";
 		if (live?.compactions?.length) return "compacting";
 		return Date.now() - this.completedAt < this.bot.cooldownMs ? "cooldown" : "idle";
 	}
 
 	async isBusyForMaintenance(): Promise<boolean> {
-		if (this.stopping || this.changing || (await this.tasksBusy())) return true;
-		const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
-		return Boolean(live?.run || live?.compactions?.length);
+		return this.stopping || this.changing || (await this.tasksBusy()) || (await this.active());
 	}
 
-	/** Re-judge the newest ambient message once the turn or the cooldown it waited for is over. */
-	private wakeAmbient(): void {
-		const pending = this.ambientPending;
-		if (!pending) return;
-		this.ambientPending = null;
-		void this.trigger("ambient", pending).catch(() =>
-			log.warn("routing", "ambient_retry_failed", { category: "local_failure" }),
+	/**
+	 * Admit one Telegram update to Pi without awaiting generation. Human direct requests (and all
+	 * human inserts when no decider is configured) steer via `input`; other messages are decided
+	 * when idle or recorded via passive `write` so recent group context stays intact without loops.
+	 */
+	async admitTelegram(input: IncomingMessage): Promise<TriggerResult> {
+		if (this.stopping || this.changing) return "skipped_stopping";
+		const { row, kind, direct } = input;
+		const requestId = `tg:${input.updateId}`;
+		// Check before deciding: Pi rejects reusing a requestId across write/input types on replay.
+		const existing = await this.conversation.commit(
+			(tx) => tx.submissionByRequest(this.conversation.id, requestId),
+			context,
 		);
-	}
+		if (existing) return existing.type === "input" ? "started" : "recorded";
 
-	/** Ambient messages wait out a running turn, its cooldown and an in-flight decision. */
-	private async ambientGate(trigger: RoutingTrigger): Promise<TriggerResult | null> {
-		const status = await this.samplingState();
-		if (status === "stopping") return "skipped_stopping";
-		if (status !== "idle" || this.deciding) {
-			this.ambientPending = trigger;
-			if (status === "cooldown" && !this.cooldownTimer) {
-				this.cooldownTimer = setTimeout(
-					() => {
-						this.cooldownTimer = null;
-						this.wakeAmbient();
+		let speak = Boolean(direct);
+		if (!speak && kind === "inserted") {
+			if (!this.deps.decider) {
+				speak = !row.is_bot;
+			} else {
+				const status = await this.samplingState();
+				if (status === "stopping") return "skipped_stopping";
+				if (status === "idle") {
+					const probability = await this.deps.decider.decide(
+						await this.deciderSlice(row, this.deps.decider.seesImages),
+					);
+					log.info("routing", "decider", { message_id: row.message_id, probability });
+					// Never fail-open on another bot's message: classifier outages must not start bot-to-bot loops.
+					speak = probability == null ? !row.is_bot : probability >= this.bot.decider!.threshold;
+				}
+			}
+		}
+
+		const mediaNotes = speak
+			? await this.mediaNotesForTurn(row)
+			: kind === "inserted"
+				? this.cachedMediaNotes(row)
+				: [];
+		if (this.stopping || this.changing) return "skipped_stopping";
+
+		const line =
+			kind === "edited"
+				? renderMessageEdit(this.db, row, undefined, MAX_MESSAGE_CHARS)
+				: renderMessages(this.db, [row], MAX_MESSAGE_CHARS);
+		const content = [line, ...mediaNotes].join("\n");
+		const stickerNote =
+			kind === "inserted"
+				? boundedText(
+						batchStickerCandidates(this.db, this.config.groupChatId, [row.message_id], this.bot.stickerSets),
+						MAX_MESSAGE_CHARS,
+					)
+				: "";
+		const data: Record<string, string | number | boolean> = { messageId: row.message_id };
+		if (direct) data.direct = true;
+		if (stickerNote) data.stickerNote = stickerNote;
+
+		await this.conversation.submit(
+			speak
+				? { type: "input", requestId, content, whenBusy: "steer", entry: { kind: "telegram.input", data } }
+				: {
+						type: "write",
+						requestId,
+						entry: {
+							kind: "telegram.message",
+							model: [{ role: "user", content, timestamp: Date.now() }],
+							data,
+						},
 					},
-					this.bot.cooldownMs - (Date.now() - this.completedAt),
-				);
-				this.cooldownTimer.unref();
-			}
-			return status === "cooldown" ? "skipped_cooldown" : "skipped_busy";
-		}
-		if (!this.deps.decider) return trigger.fromBot ? "declined" : null;
-		this.deciding = true;
-		let probability: number | null;
-		try {
-			probability = await this.deps.decider.decide(await this.deciderSlice(this.deps.decider.seesImages));
-		} finally {
-			this.deciding = false;
-		}
-		log.info("routing", "decider", { message_id: trigger.messageId, probability });
-		// Never fail-open on another bot's message: classifier outages must not start bot-to-bot loops.
-		if (probability == null) {
-			if (trigger.fromBot) {
-				this.wakeAmbient();
-				return "declined";
-			}
-			return null;
-		}
-		if (probability >= this.bot.decider!.threshold) return null;
-		// Messages that arrived during the decision were not part of the slice.
-		this.wakeAmbient();
-		return "declined";
-	}
-
-	/** The unadmitted lines, after a few admitted ones for context; images of recent media on request. */
-	private async deciderSlice(withMedia: boolean): Promise<DeciderSlice> {
-		const admitted = (await this.state())!.admittedSeq;
-		const high = messageEventHighWater(this.db, this.config.groupChatId);
-		const events = (from: number, through: number, limit: number) =>
-			listRecentMessageEvents(this.db, this.config.groupChatId, from, through, limit).filter(
-				(event) => event.kind === "message",
-			);
-		// The newest lines matter most, so an oversized slice keeps its tail.
-		const render = (list: MessageEvent[]) =>
-			serializeMessageEvents(this.db, list, MAX_MESSAGE_CHARS).slice(-DECIDER_SLICE_CHARS);
-		const recent = events(admitted, high, 40);
-		return {
-			earlier: render(events(0, admitted, 6)),
-			recent: render(recent),
-			media: withMedia ? await this.deciderMedia(recent) : [],
-		};
-	}
-
-	/** Images the decider can use within a short wait; media that is not ready stays a text placeholder. */
-	private async deciderMedia(events: MessageEvent[]): Promise<DeciderMedia[]> {
-		const wanted = events
-			.flatMap((event) => {
-				const media = (event.payload as MessageRow).media;
-				if (!media) return [];
-				const parsed = JSON.parse(media) as { kind?: string; file_unique_id?: unknown };
-				return parsed.file_unique_id
-					? [{ messageId: event.messageId, kind: parsed.kind ?? "media", id: String(parsed.file_unique_id) }]
-					: [];
-			})
-			.slice(-DECIDER_MAX_MEDIA);
-		if (wanted.length === 0) return [];
-		const signal = AbortSignal.timeout(DECIDER_MEDIA_WAIT_MS);
-		// Do not pass the 3s signal into shared `prepareMediaImages` deduplication, or a slow decider wait would abort `ensureVision`.
-		const options = {
-			cacheDir: join(this.config.dataDir, "media"),
-			videoTranscoder: this.deps.videoTranscoder,
-		};
-		const late = new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true }));
-		const settled = await Promise.all(
-			wanted.map((item) =>
-				Promise.race([prepareMediaImages(this.db, this.deps.api, item.id, options).catch(() => null), late]),
-			),
+			context,
 		);
-		return wanted.flatMap((item, index) => {
-			const prepared = settled[index];
-			if (!prepared?.ok) return [];
-			return [{ messageId: item.messageId, kind: item.kind, images: prepared.images }];
-		});
+		return speak ? "started" : "recorded";
 	}
 
-	async trigger(source: TriggerSource, trigger: RoutingTrigger): Promise<TriggerResult> {
-		if (this.stopping || this.changing) return "skipped_stopping";
-		if (source === "ambient") {
-			const gated = await this.ambientGate(trigger);
-			if (gated) return gated;
-		}
-		if (this.stopping || this.changing) return "skipped_stopping";
-		const epoch = (await this.state())!.epoch;
-		await this.prepareVision();
-		const requestId = `telegram:${trigger.chatId}:${trigger.messageId}`;
-		const result = await this.conversation.commit(async (tx): Promise<TriggerResult> => {
-			const state = await tx.doc(TelegramState, this.conversation.id);
-			if (this.stopping || this.changing || state.epoch !== epoch) return "skipped_stopping";
-			const live = await tx.doc(LiveDoc, this.conversation.id);
-			// A turn started while the decider ran; this message waits for it to finish.
-			if (source === "ambient" && (live.run || live.compactions?.length)) {
-				this.ambientPending = trigger;
-				return "skipped_busy";
-			}
-			const accepted = live.run ? "coalesced" : "started";
-			if (await tx.submissionByRequest(this.conversation.id, requestId)) return accepted;
-			const high = messageEventHighWater(this.db, this.config.groupChatId);
-			const events = listRecentMessageEvents(this.db, this.config.groupChatId, state.admittedSeq, high, 256);
-			const row = groupMessage(this.db, this.config.groupChatId, trigger.messageId);
-			if (!row) return "skipped_stopping";
-			const current: MessageEvent = {
-				ingestSeq: high,
-				chatId: trigger.chatId,
-				messageId: trigger.messageId,
-				revision: 0,
-				kind: "message",
-				eventDate: row.date,
-				payload: row,
-			};
-			const currentSize = serializeMessageEvents(this.db, [current], MAX_MESSAGE_CHARS).length;
-			const currentIsPending =
-				state.pending[String(trigger.messageId)] != null || (this.bot.tools.send && source === "direct");
-			const pending = pendingInput(
-				Object.fromEntries(Object.entries(state.pending).filter(([id]) => Number(id) !== trigger.messageId)),
-				MAX_INPUT_CHARS - currentSize - 16,
-			);
-			const required = currentIsPending ? [trigger.messageId, ...pending.required] : pending.required;
-			const owed = pending.text ? `〔待回应〕\n${pending.text}` : "";
-			const selected = [current];
-			let remaining = MAX_INPUT_CHARS - currentSize - owed.length - 2;
-			const included = new Set([trigger.messageId, ...required]);
-			for (const event of [...events].reverse()) {
-				if (event.kind === "message" && included.has(event.messageId)) continue;
-				const size = serializeMessageEvents(this.db, [event], MAX_MESSAGE_CHARS).length;
-				if (size + 1 > remaining) continue;
-				selected.unshift(event);
-				remaining -= size + 1;
-				if (event.kind === "message") included.add(event.messageId);
-			}
-			// Serialize the admitted batch once: parent visibility and date separators span every event.
-			const segments = serializeMessageSegments(this.db, selected, MAX_MESSAGE_CHARS);
-			if (currentIsPending) state.pending[String(trigger.messageId)] = segments.at(-1)!.text;
-			const content = [segments.map((segment) => segment.text).join("\n"), owed].filter(Boolean).join("\n\n");
-			const stickerNote = boundedText(
-				batchStickerCandidates(
-					this.db,
-					this.config.groupChatId,
-					[
-						...new Set([
-							...selected
-								.filter((event) => event.kind === "message" || event.kind === "edit")
-								.map((event) => event.messageId),
-							...required,
-						]),
-					],
-					this.bot.stickerSets,
-				),
-				Math.min(MAX_MESSAGE_CHARS, MAX_INPUT_CHARS - content.length),
-			);
-			await this.conversation.admit(tx, {
-				type: "input",
-				requestId,
-				content,
-				whenBusy: "steer",
-				entry: {
-					kind: "telegram.input",
-					data: { messageId: trigger.messageId, required, through: high, stickerNote },
-				},
-			});
-			state.admittedSeq = high;
-			return accepted;
-		}, context);
-		// The admitted batch already carries every message up to this one.
-		if ((result === "started" || result === "coalesced") && (this.ambientPending?.messageId ?? 0) <= trigger.messageId)
-			this.ambientPending = null;
-		return result;
-	}
-
-	private async prepareVision(): Promise<void> {
-		if (!this.deps.visionExecutor || this.config.media.maxPerTurn === 0) return;
-		const high = messageEventHighWater(this.db, this.config.groupChatId);
-		const events = listRecentMessageEvents(
+	/** Bounded canonical group slice for the classifier: last 6 lines as earlier, current as recent. */
+	private async deciderSlice(row: MessageRow, withMedia: boolean): Promise<DeciderSlice> {
+		const earlierRows = recentGroupMessages(
 			this.db,
 			this.config.groupChatId,
-			(await this.state())!.admittedSeq,
-			high,
-			256,
+			DECIDER_EARLIER_MESSAGES,
+			row.message_id - 1,
 		);
-		const ids = [
-			...new Set(
-				events
-					.flatMap((event) => {
-						const media = (event.payload as MessageRow).media;
-						return media ? [String(JSON.parse(media).file_unique_id ?? "")] : [];
-					})
-					.filter(Boolean),
-			),
-		].slice(-this.config.media.maxPerTurn);
-		const work = Promise.allSettled(
-			ids.map((id) =>
-				ensureVision(this.db, this.deps.api, id, this.deps.visionExecutor!, {
-					cacheDir: join(this.config.dataDir, "media"),
-					videoTranscoder: this.deps.videoTranscoder,
-					scheduler: this.deps.visionScheduler,
-				}),
-			),
+		const render = (list: MessageRow[]) => renderMessages(this.db, list, MAX_MESSAGE_CHARS).slice(-DECIDER_SLICE_CHARS);
+		return {
+			earlier: render(earlierRows),
+			recent: render([row]),
+			media: withMedia ? await this.deciderMedia(row) : [],
+		};
+	}
+
+	/** Current message's image for a multimodal decider within a short wait; slow media stays text. */
+	private async deciderMedia(row: MessageRow): Promise<DeciderMedia[]> {
+		const media = parseVisionMedia(row);
+		if (!media) return [];
+		// Do not pass the timeout signal into shared `prepareMediaImages` deduplication, or it would abort `ensureVision`.
+		const prepared = await withTimeout(
+			prepareMediaImages(this.db, this.deps.api, media.fileUniqueId, this.mediaOptions()).catch(() => null),
+			DECIDER_MEDIA_WAIT_MS,
 		);
-		let timer: ReturnType<typeof setTimeout> | undefined;
-		await Promise.race([
-			work,
-			new Promise((resolve) => {
-				timer = setTimeout(resolve, 2500);
-			}),
-		]);
-		clearTimeout(timer);
+		return prepared?.ok ? [{ messageId: row.message_id, kind: media.kind, images: prepared.images }] : [];
+	}
+
+	/** Free cached vision lookup for passive chatter; never triggers an inference call. */
+	private cachedMediaNotes(row: MessageRow): string[] {
+		const media = parseVisionMedia(row);
+		if (!media) return [];
+		const { text } = cachedVision(this.db, media.fileUniqueId);
+		return text ? [renderMediaUpdate(row.message_id, media.kind, text, MAX_MESSAGE_CHARS)] : [];
+	}
+
+	/** On-demand vision for speaking turns: current/reply first, plus recent undescribed media and at most one recent cached item. */
+	private async mediaNotesForTurn(row: MessageRow): Promise<string[]> {
+		const toTarget = (item: MessageRow) => {
+			const media = parseVisionMedia(item);
+			return media ? { messageId: item.message_id, ...media, ...cachedVision(this.db, media.fileUniqueId) } : null;
+		};
+		const replyRow =
+			row.reply_to_message_id != null && row.reply_to_message_id !== row.message_id
+				? groupMessage(this.db, this.config.groupChatId, row.reply_to_message_id)
+				: null;
+		const primary = [row, replyRow]
+			.filter((item): item is MessageRow => item != null)
+			.map(toTarget)
+			.filter((item) => item != null);
+		const primaryIds = new Set(primary.map((item) => item.messageId));
+		const nearby = recentGroupMessages(this.db, this.config.groupChatId, RECENT_MEDIA_LOOKBACK, row.message_id - 1)
+			.reverse()
+			.filter((item) => !primaryIds.has(item.message_id) && row.date - item.date <= RECENT_MEDIA_WINDOW_SEC)
+			.map(toTarget)
+			.filter((item) => item != null);
+		const recentCached = nearby.find((item) => item.described && item.text);
+		const targets = [...primary, ...nearby.filter((item) => !item.described), ...(recentCached ? [recentCached] : [])];
+		if (targets.length === 0) return [];
+
+		if (this.deps.visionExecutor && this.config.media.maxPerTurn > 0) {
+			const toDescribe = [...new Set(targets.filter((item) => !item.described).map((item) => item.fileUniqueId))].slice(
+				0,
+				this.config.media.maxPerTurn,
+			);
+			if (toDescribe.length > 0) {
+				const options = { ...this.mediaOptions(), scheduler: this.deps.visionScheduler };
+				await withTimeout(
+					Promise.allSettled(
+						toDescribe.map((id) => ensureVision(this.db, this.deps.api, id, this.deps.visionExecutor!, options)),
+					),
+					VISION_WAIT_MS,
+				);
+			}
+		}
+		return targets
+			.sort((a, b) => a.messageId - b.messageId)
+			.flatMap((item) => {
+				const text = item.text ?? cachedVision(this.db, item.fileUniqueId).text;
+				return text ? [renderMediaUpdate(item.messageId, item.kind, text, MAX_MESSAGE_CHARS)] : [];
+			});
 	}
 
 	private async currentMessage(ctx: Context): Promise<number | null> {
-		const entries = (await this.conversation.context(ctx)).entries;
-		return (
-			[...entries]
-				.reverse()
-				.map((entry) => metadata(entry)?.messageId)
-				.find((id) => id != null) ?? null
+		const { entries } = await this.conversation.context(ctx);
+		const hit = entries.findLast(
+			(entry) =>
+				(entry.kind === "telegram.input" || entry.kind === "telegram.task") && metadata(entry)?.messageId != null,
 		);
+		return hit ? (metadata(hit)?.messageId ?? null) : null;
 	}
 
-	private async admitTaskReplies(ctx: Context): Promise<void> {
-		const entries = (await this.conversation.context(ctx)).entries;
-		await this.conversation.commit(async (tx) => {
-			const state = await tx.doc(TelegramState, this.conversation.id);
-			for (const entry of entries) {
-				if (entry.kind !== "telegram.task" || entry.id <= state.taskSeen) continue;
-				state.taskSeen = entry.id;
-				const data = metadata(entry);
-				if (!data?.messageId || data.phase === "progress") continue;
-				const message = entry.model?.[0];
-				const text = message ? contentText(message.content) : "";
-				state.pending[String(data.messageId)] = boundedText(text, MAX_MESSAGE_CHARS);
-			}
-		}, ctx);
-	}
-
-	private async recordSend(tx: Tx): Promise<void> {
-		const state = await tx.doc(TelegramState, this.conversation.id);
-		const inbox = await tx.doc(InboxDoc, this.conversation.id);
-		const queued = new Set(
-			inbox.items.flatMap((item) => {
-				if (item.mode === "write") return [];
-				const id = (item.entry?.data as { messageId?: number } | undefined)?.messageId;
-				return id == null ? [] : [String(id)];
-			}),
-		);
-		for (const id of Object.keys(state.pending)) {
-			if (!queued.has(id)) delete state.pending[id];
-		}
-	}
-
+	/** One bounded retry when a direct request or task completion yielded privately with no send. */
 	private async repairReply(ctx: Context) {
 		if (!this.bot.tools.send) return;
-		const entries = (await this.conversation.context(ctx)).entries;
-		const input = entries.findLastIndex((entry) => entry.kind.startsWith("telegram."));
-		if (
-			input < 0 ||
-			entries
-				.slice(input + 1)
-				.some(
-					(entry) =>
-						entry.kind === "pi.user" &&
-						entry.model?.some((message) => contentText(message.content).startsWith(REPLY_RECOVERY_PROMPT)),
-				)
-		)
-			return;
-		const pending = pendingInput((await this.state())!.pending, MAX_INPUT_CHARS - REPLY_RECOVERY_PROMPT.length - 1);
-		if (pending.text) return { kind: "continue" as const, continue: `${REPLY_RECOVERY_PROMPT}\n${pending.text}` };
+		const first = (await this.harness.snapshot(LiveDoc, this.conversation.id, ctx))?.run?.first;
+		if (first == null) return;
+		const send = await this.harness.snapshot(SendCount, this.conversation.id, ctx);
+		if (send && send.run === first && (send.sent || send.blocked)) return;
+		const runEntries = (await this.conversation.context(ctx)).entries.filter((entry) => entry.id >= first);
+		const needsReply = runEntries.some((entry) => {
+			const data = metadata(entry);
+			return (
+				(entry.kind === "telegram.input" && data?.direct) ||
+				(entry.kind === "telegram.task" && data?.phase !== "progress")
+			);
+		});
+		if (!needsReply) return;
+		const retried = runEntries.some(
+			(entry) =>
+				entry.kind === "pi.user" &&
+				entry.model?.some((message) => contentText(message.content).startsWith(REPLY_RECOVERY_PROMPT)),
+		);
+		if (retried) return;
+		return { kind: "continue" as const, continue: REPLY_RECOVERY_PROMPT };
 	}
 
 	async controlSnapshot(): Promise<RuntimeControlSnapshot> {
-		const state = (await this.state())!;
-		const view = await this.conversation.context(context);
-		const composed = this.contextComposition(view.entries);
+		const [state, view, status, usage] = await Promise.all([
+			this.state(),
+			this.conversation.context(context),
+			this.samplingState(),
+			this.harness.usage(context),
+		]);
+		const estimated = estimateContextTokens(view.messages).tokens;
+		const composed = contextComposition(view.entries, estimated);
 		return {
-			state: await this.samplingState(),
-			epoch: state.epoch,
+			state: status,
+			epoch: state!.epoch,
 			provider: this.bot.provider,
 			model: this.bot.model,
 			reasoningEffort: this.bot.reasoningEffort,
 			contextWindow: this.displayContextWindow(),
-			currentContextTokens: Math.max(estimateContextTokens(view.messages).tokens, total(composed)),
+			currentContextTokens: Math.max(
+				estimated,
+				composed.system + composed.tools + composed.summary + composed.messages,
+			),
 			context: composed,
 			cooldownMs: this.bot.cooldownMs,
 			decider: this.bot.decider,
 			lastCompact: this.lastCompact,
-			usage: await this.harness.usage(context),
+			usage,
 		};
-	}
-
-	/** Local estimates per part, calibrated by the provider's count once a request has reported one. */
-	private contextComposition(entries: readonly EntryRecord[]): ContextComposition {
-		const parts = this.estimateComposition(entries);
-		const scale = this.tokenScale ?? 1;
-		return {
-			system: Math.round(parts.system * scale),
-			tools: Math.round(parts.tools * scale),
-			summary: Math.round(parts.summary * scale),
-			messages: Math.round(parts.messages * scale),
-		};
-	}
-
-	private estimateComposition(entries: readonly EntryRecord[]): ContextComposition {
-		const parts: ContextComposition = { system: 0, tools: 0, summary: 0, messages: 0 };
-		for (const entry of entries) {
-			for (const message of entry.model ?? []) {
-				const tokens = estimateMessageTokens(message);
-				if (message.role === "system") {
-					const toolTokens =
-						(message.toolsAdded?.length ? estimateTextTokens(JSON.stringify(message.toolsAdded)) : 0) +
-						(message.toolsRemoved?.length ? estimateTextTokens(JSON.stringify(message.toolsRemoved)) : 0);
-					parts.tools += toolTokens;
-					parts.system += Math.max(0, tokens - toolTokens);
-				} else if (entry.kind === "pi.compaction") {
-					parts.summary += tokens;
-				} else {
-					parts.messages += tokens;
-				}
-			}
-			const stickerNote = metadata(entry)?.stickerNote;
-			if (entry.kind === "telegram.input" && stickerNote) parts.messages += estimateTextTokens(stickerNote);
-		}
-		return parts;
 	}
 
 	async compactForControl(): Promise<ManualCompactResult> {
 		if (this.stopping || this.changing) return { ok: false, code: "stopping" };
-		const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
-		if (live?.run || live?.compactions?.length) return { ok: false, code: "busy" };
+		if (await this.active()) return { ok: false, code: "busy" };
 		const tokensBefore = estimateContextTokens((await this.conversation.context(context)).messages).tokens;
 		const result = await this.harness.waitForTask(await this.conversation.compact(undefined, context), context);
 		const outcome = result.state.outcome;
@@ -771,6 +681,7 @@ export class BotRuntime {
 	get catalog() {
 		return this.models;
 	}
+
 	async refreshModels(signal: AbortSignal) {
 		const candidate = await createInstalledPiModelRuntime({ cwd: this.config.configDir });
 		try {
@@ -807,8 +718,7 @@ export class BotRuntime {
 		this.changing = true;
 		let write: ReturnType<typeof persist> | undefined;
 		try {
-			const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
-			if (live?.run || live?.compactions?.length || (await this.tasksBusy())) return { ok: false, code: "busy" };
+			if ((await this.active()) || (await this.tasksBusy())) return { ok: false, code: "busy" };
 			// A configured OAuth account may already have lost its refresh token. Ask Pi to
 			// resolve it before replacing the working model or resetting its transcript.
 			if (this.models.isUsingOAuth(provider) && process.env.PI_OFFLINE === undefined) {
@@ -848,20 +758,24 @@ export class BotRuntime {
 			return false;
 		}
 	}
+
 	async taskStatusForControl(): Promise<string | null> {
 		const crons = this.bot.tools.send ? describeCrons(this.db) : "";
 		const parts = [await this.tasks?.describe(), crons].filter(Boolean);
 		return parts.length ? parts.join("\n") : this.bot.tools.send ? "no tasks or cron jobs" : null;
 	}
+
 	async cancelTaskForControl(id: string): Promise<{ ok: true } | { ok: false; code: "unavailable" | "unknown_task" }> {
 		if (id.startsWith("c")) return removeCron(this.db, id) ? { ok: true } : { ok: false, code: "unknown_task" };
 		return this.tasks && (await this.tasks.cancel(id))
 			? { ok: true }
 			: { ok: false, code: this.tasks ? "unknown_task" : "unavailable" };
 	}
+
 	async tasksBusy(): Promise<boolean> {
 		return this.tasks?.busy() ?? false;
 	}
+
 	async resetBoxForControl(): Promise<{ ok: true } | { ok: false; code: "unavailable" | "failed" }> {
 		if (!this.workBox) return { ok: false, code: "unavailable" };
 		try {
@@ -871,29 +785,38 @@ export class BotRuntime {
 			return { ok: false, code: "failed" };
 		}
 	}
+
 	async resetBox(reason: "tool" | "weekly" | "admin"): Promise<void> {
 		if (!this.workBox) return;
-		if (reason !== "tool" && this.changing) throw new Error("session change in progress");
-		if (reason !== "tool") this.changing = true;
-		try {
-			if (reason !== "tool") {
-				await this.conversation.abort(context);
-				await this.tasks?.clear();
-			}
+		if (reason === "tool") {
 			await this.workBox.reset();
-			appendNoteEvent(this.db, this.config.groupChatId, 0, `box:${Date.now()}`, {
-				source: "system",
-				text: "工作区已清空。",
-			});
+			return;
+		}
+		if (this.changing) throw new Error("session change in progress");
+		this.changing = true;
+		try {
+			await this.conversation.abort(context);
+			await this.tasks?.clear();
+			await this.workBox.reset();
+			await this.conversation.submit(
+				{
+					type: "write",
+					entry: {
+						kind: "telegram.note",
+						model: [{ role: "user", content: "[系统] 工作区已清空。", timestamp: Date.now() }],
+					},
+				},
+				context,
+			);
 		} finally {
-			if (reason !== "tool") this.changing = false;
+			this.changing = false;
 		}
 	}
+
 	async stop(): Promise<void> {
 		this.stopping = true;
 		this.typing.stop();
 		if (this.cronTimer) clearInterval(this.cronTimer);
-		if (this.cooldownTimer) clearTimeout(this.cooldownTimer);
 		await this.cronRunning;
 		try {
 			await this.harness?.close(context);

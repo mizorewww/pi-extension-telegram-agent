@@ -3,7 +3,6 @@ import { transaction as atomic } from "../db/db.ts";
 
 import type { DatabaseSync as Database } from "node:sqlite";
 import { log } from "../observability/log.ts";
-import { appendMediaUpdateEvents } from "../db/message-events.ts";
 import { extractUpdateMessage, normalizeMessage, type CanonicalMessage } from "../telegram/normalize.ts";
 import { assignStickerShortId } from "../media/sticker-catalog.ts";
 
@@ -94,21 +93,12 @@ function insertMessage(db: Database, m: CanonicalMessage): IngestResult {
 			m.media ? JSON.stringify(m.media) : null,
 		);
 	if (res.changes === 0) {
-		// Content enrichment appends a metadata delta, but cannot trigger another reply.
 		if (m.reply_snapshot) {
 			db.prepare(
 				"UPDATE messages SET reply_snapshot = ? WHERE chat_id = ? AND message_id = ? AND reply_snapshot IS NULL",
 			).run(JSON.stringify(m.reply_snapshot), m.chat_id, m.message_id);
 		}
 		return { kind: "duplicate", chatId: m.chat_id, messageId: m.message_id };
-	}
-	if (m.media) {
-		// A description persisted for this shared media identity joins the new message as a
-		// media_update delta.
-		const cached = db
-			.prepare("SELECT json_extract(vision, '$.text') AS text FROM media WHERE file_unique_id = ?")
-			.get(m.media.file_unique_id) as { text: string | null } | null;
-		if (cached?.text) appendMediaUpdateEvents(db, m.media.file_unique_id, cached.text, m);
 	}
 	return { kind: "inserted", chatId: m.chat_id, messageId: m.message_id };
 }

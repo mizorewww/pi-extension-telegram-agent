@@ -6,7 +6,6 @@ import { clampThinkingLevel, contentText, type ImageContent, type TextContent } 
 import type { BotApi } from "../telegram/api.ts";
 import type { BotConfig } from "../config.ts";
 import { classifyPiProviderFailure, type PiProviderFailureCategory } from "../agent/model-runtime.ts";
-import { appendMediaUpdateEvents } from "../db/message-events.ts";
 import { dedupeInFlight, isVideoMedia, isVisionMedia } from "./local-cache.ts";
 import {
 	prepareMediaImages,
@@ -149,7 +148,6 @@ export function ensureVision(
 					}),
 					fileUniqueId,
 				);
-				if (result.text) appendMediaUpdateEvents(db, fileUniqueId, result.text);
 			}
 			return result.text;
 		};

@@ -11,9 +11,8 @@ import {
 } from "../agent/model-runtime.ts";
 import { MessageRouter } from "../agent/router.ts";
 import { BotRuntime } from "../agent/runtime.ts";
-import { groupMessage } from "../db/message-events.ts";
 import { loadConfig } from "../config.ts";
-import { getDaemonState, openDb, setDaemonState } from "../db/db.ts";
+import { getDaemonState, groupMessage, openDb, setDaemonState } from "../db/db.ts";
 import { applyRetention } from "../db/retention.ts";
 import { pruneMediaCache } from "../media/lifecycle.ts";
 import { inspectVideoTranscoder } from "../media/video-frames.ts";
@@ -30,8 +29,7 @@ import {
 	TelegramControlCommandService,
 	TelegramControlCoordinator,
 } from "../telegram/control-command.ts";
-import type { IngestResult } from "../telegram/ingest.ts";
-import { Poller } from "../telegram/poller.ts";
+import { type PendingDispatch, Poller } from "../telegram/poller.ts";
 
 // systemd is the only supervisor and keeps a single copy of this process.
 const config = loadConfig();
@@ -119,21 +117,19 @@ semantic?.start();
 
 let maintenanceRunning: Promise<void> | null = null;
 async function runRetentionMaintenance(): Promise<void> {
-	const through = await runtime.admittedThrough();
 	const now = Date.now();
 	let cursor = 0;
-	const totals = { rawUpdates: 0, messageEvents: 0, mediaFailed: 0 };
+	const totals = { rawUpdates: 0, mediaFailed: 0 };
 	while (!stopping) {
-		const batch = applyRetention(db, config.retention, through, now);
+		const batch = applyRetention(db, config.retention, now);
 		const media = pruneMediaCache(db, mediaDir, now, cursor);
 		cursor = media.cursor;
 		totals.mediaFailed += media.failed;
 		totals.rawUpdates += batch.rawUpdates;
-		totals.messageEvents += batch.messageEvents;
-		if (!batch.rawUpdates && !batch.messageEvents && !media.scanned) break;
+		if (!batch.rawUpdates && !media.scanned) break;
 		await setImmediate(); // Drain old backlog in bounded transactions without blocking live messages.
 	}
-	if (totals.rawUpdates || totals.messageEvents || totals.mediaFailed) log.info("daemon", "retention_pruned", totals);
+	if (totals.rawUpdates || totals.mediaFailed) log.info("daemon", "retention_pruned", totals);
 	db.exec("PRAGMA optimize; PRAGMA wal_checkpoint(PASSIVE);");
 }
 const maintenance = () => {
@@ -168,7 +164,7 @@ boxResetTimer.unref();
 
 // Routing and control both run inside the poller's durable handoff: the pending dispatch is
 // only deleted after this handler returns, so a crash before claim/handle replays the update.
-const onMessage = async (result: IngestResult, update: unknown) => {
+const onMessage = async (result: PendingDispatch, update: unknown) => {
 	log.info("telegram_ingest", "update_committed", {
 		kind: result.kind,
 		chat_id: result.chatId,

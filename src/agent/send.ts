@@ -1,7 +1,6 @@
-import type { Database } from "../db/db.ts";
+import { groupMessage, type Database } from "../db/db.ts";
 import type { BotApi } from "../telegram/api.ts";
 import { isReactionEmoji } from "../telegram/api.ts";
-import { groupMessage } from "../db/message-events.ts";
 import { fileIdFor } from "../media/local-cache.ts";
 import { log } from "../observability/log.ts";
 import { BoxError, type WorkBox } from "../sandbox/box.ts";

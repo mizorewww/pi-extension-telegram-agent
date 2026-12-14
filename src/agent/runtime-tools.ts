@@ -1,6 +1,5 @@
 // Telegram tools are ordinary Pi Durable tools; Pi owns validation, code mode and nested-call cleanup.
-import type { Database } from "../db/db.ts";
-import type { Context } from "@earendil-works/chord/context";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/tools";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
@@ -13,15 +12,16 @@ import {
 	ToolTask,
 	wrapTool,
 	type Conversation,
+	type ConversationId,
 	type Extension,
 	type Harness,
 	type ToolExecutionApi,
-	type Tx,
 	type ToolRegistration,
 	type ToolTaskCheckpoint,
+	type Tx,
 } from "@earendil-works/pi-durable";
 import type { AppConfig, BotConfig } from "../config.ts";
-import { groupMessage } from "../db/message-events.ts";
+import { groupMessage, type Database } from "../db/db.ts";
 import { fileIdFor, MEDIA_DOWNLOAD_MAX_BYTES } from "../media/local-cache.ts";
 import { log } from "../observability/log.ts";
 import type { WorkBox } from "../sandbox/box.ts";
@@ -58,62 +58,85 @@ export interface BotRuntimeToolHost {
 	conversation(): Conversation;
 	allowedReactions(): ReadonlySet<string> | null;
 	currentMessage(api: ToolExecutionApi, context: Context): Promise<number | null>;
-	recordSend(tx: Tx): Promise<void>;
 	resetBox(reason: "tool"): Promise<void>;
 }
 
-const SendCount = defineDoc<{ run: number; count: number; blocked: boolean }>({
+export const SendCount = defineDoc<{ run: number; count: number; sent?: boolean; blocked: boolean }>({
 	kind: "telegram.send-count",
 	version: 1,
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
-	initial: () => ({ run: 0, count: 0, blocked: false }),
+	initial: () => ({ run: 0, count: 0, sent: false, blocked: false }),
 	checkpointWhen: () => false,
 });
 const output = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const structured = (value: JsonValue) => ({ ...output(JSON.stringify(value)), structuredOutput: value });
 
-async function receipt(host: BotRuntimeToolHost, taskId: number, blocked: boolean, context: Context) {
+async function sendState(tx: Tx, conversationId: ConversationId, taskId: number) {
+	const run = (await tx.doc(LiveDoc, conversationId)).run?.first ?? taskId;
+	const state = await tx.doc(SendCount, conversationId);
+	if (state.run !== run) {
+		state.run = run;
+		state.count = 0;
+		state.sent = false;
+		state.blocked = false;
+	}
+	return state;
+}
+
+async function updateSend(host: BotRuntimeToolHost, run: number, patch: { blocked?: boolean; sent?: boolean }) {
 	const conversation = host.conversation();
 	await conversation.commit(async (tx) => {
-		if (blocked) {
-			const state = await tx.doc(SendCount, conversation.id);
-			state.run = (await tx.doc(LiveDoc, conversation.id)).run?.first ?? taskId;
-			state.blocked = true;
-		}
-		await host.recordSend(tx);
-	}, context);
+		const state = await tx.doc(SendCount, conversation.id);
+		if (state.run !== run) return;
+		if (patch.sent) state.sent = true;
+		if (patch.blocked !== undefined) state.blocked = patch.blocked;
+	}, BACKGROUND_CONTEXT);
 }
 
 async function send(host: BotRuntimeToolHost, params: SendParams, api: ToolExecutionApi, context: Context) {
-	if (params.message || params.rich || params.sticker || params.files?.length) {
-		await api.commit(async (tx) => {
-			const run = (await tx.doc(LiveDoc, api.conversationId)).run?.first ?? api.taskId;
-			const count = await tx.doc(SendCount, api.conversationId);
-			if (count.run !== run) {
-				count.run = run;
-				count.count = 0;
-				count.blocked = false;
-			}
-			if (count.blocked) throw new Error("no_retry: previous send outcome is unknown");
-			if (count.count >= MAX_SENDS_PER_TURN) throw new Error("send limit reached; stop this script");
-			count.count++;
+	context.abortSignal?.throwIfAborted();
+	const createsMessage = Boolean(params.message || params.rich || params.sticker || params.files?.length);
+	const triggerMessageId = await host.currentMessage(api, context);
+	context.abortSignal?.throwIfAborted();
+	let run = 0;
+	if (createsMessage) {
+		// Persist blocked before Telegram create so a crash or failed receipt never makes it retryable.
+		run = await api.commit(async (tx) => {
+			const state = await sendState(tx, api.conversationId, api.taskId);
+			if (state.blocked) throw new Error("no_retry: previous send outcome is unknown");
+			if (state.count >= MAX_SENDS_PER_TURN) throw new Error("send limit reached; stop this script");
+			state.count++;
+			state.blocked = true;
+			return state.run;
 		}, context);
 	}
-	context.abortSignal?.throwIfAborted();
-	const result = await executeAgentSend(params, {
-		db: host.db,
-		api: host.api,
-		chatId: host.config.groupChatId,
-		allowedReactions: host.allowedReactions(),
-		box: host.box,
-		triggerMessageId: await host.currentMessage(api, context),
-	});
-	if ("outcome" in result.details || result.details.sent.length) {
-		// A failed local receipt cannot make a committed/unknown Telegram create retryable.
+	let result: Awaited<ReturnType<typeof executeAgentSend>>;
+	try {
+		result = await executeAgentSend(params, {
+			db: host.db,
+			api: host.api,
+			chatId: host.config.groupChatId,
+			allowedReactions: host.allowedReactions(),
+			box: host.box,
+			triggerMessageId,
+		});
+	} catch (error) {
+		if (createsMessage) {
+			// executeAgentSend only throws on deterministic rejection before any Telegram create.
+			try {
+				await updateSend(host, run, { blocked: false });
+			} catch {
+				log.warn("agent", "send_receipt_failed", { category: "local_failure" });
+			}
+		}
+		throw error;
+	}
+	if (createsMessage && !("outcome" in result.details)) {
+		// Leave blocked = true on unknown/partial/committed outcomes or if this local receipt fails.
 		try {
-			await receipt(host, api.taskId, "outcome" in result.details, context);
+			await updateSend(host, run, { blocked: false, sent: result.details.sent.length > 0 });
 		} catch {
 			log.warn("agent", "send_receipt_failed", { category: "local_failure" });
 		}
@@ -297,8 +320,9 @@ export async function buildBotRuntimeTools(
 					beforeTool: async (call, api, context) => {
 						if (call.name !== "send") return;
 						const live = await host.harness().snapshot(LiveDoc, api.conversationId, context);
+						const run = live?.run?.first ?? api.taskId;
 						const count = await host.harness().snapshot(SendCount, api.conversationId, context);
-						if (count?.blocked && count.run === (live?.run?.first ?? api.taskId))
+						if (count?.blocked && count.run === run)
 							return { block: "no_retry: a previous Telegram send may already have succeeded" };
 					},
 					afterTool: async (call, result, api, context) => {
@@ -311,7 +335,13 @@ export async function buildBotRuntimeTools(
 						const interrupted =
 							state?.status === "running" && (state.checkpoint as ToolTaskCheckpoint).phase === "execute";
 						if (!interrupted) return;
-						await receipt(host, api.taskId, true, context);
+						try {
+							await host.conversation().commit(async (tx) => {
+								(await sendState(tx, api.conversationId, api.taskId)).blocked = true;
+							}, BACKGROUND_CONTEXT);
+						} catch {
+							log.warn("agent", "send_receipt_failed", { category: "local_failure" });
+						}
 						return {
 							output: [{ type: "text", text: "no_retry" }],
 							details: { outcome: "unknown", sent: [] },

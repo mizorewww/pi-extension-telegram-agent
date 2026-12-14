@@ -9,15 +9,14 @@ import { configDirectory, defaultConfigPath, loadConfig, stateDirectory } from "
 import { updateBotModelConfig } from "../src/onboarding/config-core.ts";
 import { addCron, describeCrons, parseSchedule, removeCron, tickCrons } from "../src/agent/cron.ts";
 import { truncateWellFormed } from "../src/tools/semantic.ts";
-import { openDb } from "../src/db/db.ts";
+import { groupMessage, openDb, recentGroupMessages } from "../src/db/db.ts";
 import {
 	parseTelegramControlCommand,
 	parseTelegramControlCallback,
 	TelegramControlCommandService,
 } from "../src/telegram/control-command.ts";
 
-import { groupMessage, listRecentMessageEvents } from "../src/db/message-events.ts";
-import { serializeMessageEvents } from "../src/agent/serialize.ts";
+import { renderMessages } from "../src/agent/serialize.ts";
 import { queryMessages } from "../src/tools/messages.ts";
 import { TelegramControlCoordinator } from "../src/telegram/control-command.ts";
 import type { BotApi } from "../src/telegram/api.ts";
@@ -162,7 +161,7 @@ test("mutating control commands require a human admin and never reach the provid
 		db.prepare(
 			`INSERT INTO messages (chat_id,message_id,date,is_bot,text,reply_to_message_id,quote,reply_snapshot) VALUES (?,10,3,0,'visible',3,'{"text":"private quote"}','{"text":"private snapshot"}')`,
 		).run(CHAT);
-		const rendered = serializeMessageEvents(db, listRecentMessageEvents(db, CHAT, 0, 100, 10));
+		const rendered = renderMessages(db, recentGroupMessages(db, CHAT, 10));
 		assert.match(rendered, /visible/);
 		assert.doesNotMatch(rendered, /private/);
 		const { rows } = queryMessages(db, CHAT, {});

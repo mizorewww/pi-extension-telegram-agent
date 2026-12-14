@@ -12,7 +12,8 @@ const POLL_TIMEOUT_SEC = 25;
 const OFFSET_KEY = "update_offset";
 const INGEST_FAILURE_WARN_THRESHOLD = 5;
 
-export type MessageHandler = (result: IngestResult, update: unknown) => void | Promise<void>;
+export type PendingDispatch = IngestResult & { updateId: number };
+export type MessageHandler = (result: PendingDispatch, update: unknown) => void | Promise<void>;
 export type CallbackHandler = (update: unknown) => Promise<void>;
 
 export class Poller {
@@ -143,24 +144,27 @@ export class Poller {
 
 	/** Acknowledge only after routing/control accepts the durable handoff. No Telegram refetch required. */
 	private async deliverPending(): Promise<boolean> {
-		const pending = this.db
-			.prepare(`SELECT p.update_id updateId, p.kind, p.chat_id chatId, p.message_id messageId, r.json
-            FROM pending_telegram_dispatch p JOIN raw_updates r USING (update_id)`)
-			.get() as unknown as (IngestResult & { updateId: number; json: string }) | null;
-		if (!pending) return true;
-		try {
-			const { updateId, json, ...result } = pending;
-			await this.onMessage(result, JSON.parse(json));
-			this.db.prepare("DELETE FROM pending_telegram_dispatch WHERE update_id = ?").run(updateId);
-			return true;
-		} catch (error) {
-			log.error("telegram_poller", "dispatch_pending", {
-				update_id: pending.updateId,
-				message_id: pending.messageId,
-				category: errorCategory(error),
-			});
-			return false;
+		const select =
+			this.db.prepare(`SELECT p.update_id updateId, p.kind, p.chat_id chatId, p.message_id messageId, r.json
+			FROM pending_telegram_dispatch p JOIN raw_updates r USING (update_id)
+			ORDER BY p.update_id LIMIT 1`);
+		while (!this.stopped) {
+			const pending = select.get() as unknown as (PendingDispatch & { json: string }) | undefined;
+			if (!pending) return true;
+			try {
+				const { json, ...result } = pending;
+				await this.onMessage(result, JSON.parse(json));
+				this.db.prepare("DELETE FROM pending_telegram_dispatch WHERE update_id = ?").run(result.updateId);
+			} catch (error) {
+				log.error("telegram_poller", "dispatch_pending", {
+					update_id: pending.updateId,
+					message_id: pending.messageId,
+					category: errorCategory(error),
+				});
+				return false;
+			}
 		}
+		return true;
 	}
 
 	/** Backoff that aborts early on stop() so shutdown never waits out a sleep. */

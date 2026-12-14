@@ -1,5 +1,5 @@
-// Trigger routing: a human addressing the bot always gets a turn; every other message (other
-// bots included) is ambient and the runtime asks the decider, or takes a turn when none is set.
+// Trigger routing: every non-self group message is admitted to Pi once. Human @/reply/name
+// always triggers input; other messages are judged when idle or recorded passively for context.
 
 import type { DatabaseSync as Database } from "node:sqlite";
 import { log } from "../observability/log.ts";
@@ -7,23 +7,17 @@ import type { IngestResult } from "../telegram/ingest.ts";
 import type { MessageRow } from "./serialize.ts";
 
 export type DirectReason = "mention" | "reply" | "name";
-export type TriggerSource = "direct" | "ambient";
-export type TriggerResult =
-	| "started"
-	| "coalesced"
-	| "declined"
-	| "skipped_busy"
-	| "skipped_cooldown"
-	| "skipped_stopping";
+export type TriggerResult = "started" | "recorded" | "skipped_stopping";
 
-export interface RoutingTrigger {
-	chatId: number;
-	messageId: number;
-	fromBot?: boolean;
+export interface IncomingMessage {
+	updateId: number;
+	kind: "inserted" | "edited";
+	row: MessageRow;
+	direct: DirectReason | null;
 }
 
 export interface RoutingRuntime {
-	trigger(source: TriggerSource, trigger: RoutingTrigger): Promise<TriggerResult>;
+	admitTelegram(input: IncomingMessage): Promise<TriggerResult>;
 }
 
 export interface BotIdentity {
@@ -84,26 +78,25 @@ export class MessageRouter {
 	) {}
 
 	/** Runs inside the poller's durable handoff; replays are deduplicated by Pi's request id. */
-	async route(result: Pick<IngestResult, "kind">, row: MessageRow): Promise<void> {
+	async route(result: Pick<IngestResult, "kind"> & { updateId: number }, row: MessageRow): Promise<void> {
 		if (row.sender_id === this.bot.userId) return;
+		if (result.kind !== "inserted" && result.kind !== "edited") return;
 		// Other bots never address this one directly: the decider bounds bot-to-bot loops.
 		const direct = row.is_bot ? null : directReason(this.db, row, this.bot);
-		// An edit matters only when it newly addresses the bot.
-		if (result.kind !== "inserted" && !direct) return;
-		const source: TriggerSource = direct ? "direct" : "ambient";
-		const outcome = await this.runtime.trigger(source, {
-			chatId: row.chat_id,
-			messageId: row.message_id,
-			fromBot: Boolean(row.is_bot),
+		const outcome = await this.runtime.admitTelegram({
+			updateId: result.updateId,
+			kind: result.kind,
+			row,
+			direct,
 		});
 		log.info("routing", "decision", {
 			message_id: row.message_id,
-			reason: direct ?? "ambient",
+			reason: direct ?? (result.kind === "edited" ? "edit" : "ambient"),
 			from_bot: Boolean(row.is_bot),
 			outcome,
 		});
-		// Keep the poller's durable handoff pending while a human request cannot enter Pi.
-		if (outcome === "skipped_stopping" && source === "direct")
-			throw new Error("Telegram request awaits runtime admission");
+		// Keep durable handoff pending so the Telegram update retries before acknowledgment
+		// whenever the runtime is unavailable.
+		if (outcome === "skipped_stopping") throw new Error("Telegram request awaits runtime admission");
 	}
 }

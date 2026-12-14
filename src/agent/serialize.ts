@@ -1,9 +1,8 @@
 // Media renders as a text placeholder (`[图片]` / `[sticker 😄]` / `[video]` ...); set names never
-// appear (serializer v4). Written bytes never change retroactively: a later vision description
-// arrives as a media_update delta.
+// appear (serializer v4). Written bytes never change retroactively: vision descriptions arrive as
+// separate [media_update #id] lines.
 
 import type { DatabaseSync as Database } from "node:sqlite";
-import type { MediaUpdatePayload, MessageEvent, NotePayload } from "../db/message-events.ts";
 import type { ReplySnapshot } from "../telegram/normalize.ts";
 
 export const TRUNCATED = "\n[truncated]";
@@ -64,7 +63,6 @@ function senderLabel(db: Database, m: MessageRow): string {
 	return parts.length > 0 ? `${name} (${parts.join(" · ")})` : name;
 }
 
-/** Fixed text anchor for media; descriptions arrive later as media_update deltas, never inline. */
 function formatBytes(bytes: number): string {
 	if (bytes < 1024) return `${bytes} B`;
 	if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
@@ -96,7 +94,7 @@ function fmtTime(dateSec: number): string {
 	return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-function fmtDate(dateSec: number): string {
+export function fmtDate(dateSec: number): string {
 	const d = new Date(dateSec * 1000);
 	const p = (n: number) => String(n).padStart(2, "0");
 	return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
@@ -120,7 +118,7 @@ export function replySnapshot(db: Database, row: MessageRow): ReplySnapshot | nu
 	};
 }
 
-/** `visible`: ids already rendered earlier in the same batch; their replies omit the parent body. */
+/** `visible`: ids already rendered in active context; their replies omit the parent body. */
 function renderReply(db: Database, m: MessageRow, visible: ReadonlySet<number>, limit = Infinity): string {
 	const anchor = m.reply_to_message_id == null ? "" : ` ↪ #${m.reply_to_message_id}`;
 	if (
@@ -131,16 +129,14 @@ function renderReply(db: Database, m: MessageRow, visible: ReadonlySet<number>, 
 	)
 		return anchor;
 	let line = anchor;
-	if (m.reply_to_message_id != null) {
-		if (!visible.has(m.reply_to_message_id)) {
-			const parent = replySnapshot(db, m);
-			if (parent) {
-				line += ` ${parent.username ? `@${parent.username}` : (parent.display_name ?? "?")}`;
-				if (parent.text)
-					line += ` "${bounded(parent.text.replace(/\s+/g, " ").trim(), Math.max(0, limit - line.length - 3))}"`;
-				else if (parent.media) line += ` ${mediaPlaceholder(JSON.stringify(parent.media))}`;
-			} else line += ` (原消息不可见)`;
-		}
+	if (m.reply_to_message_id != null && !visible.has(m.reply_to_message_id)) {
+		const parent = replySnapshot(db, m);
+		if (parent) {
+			line += ` ${parent.username ? `@${parent.username}` : (parent.display_name ?? "?")}`;
+			if (parent.text)
+				line += ` "${bounded(parent.text.replace(/\s+/g, " ").trim(), Math.max(0, limit - line.length - 3))}"`;
+			else if (parent.media) line += ` ${mediaPlaceholder(JSON.stringify(parent.media))}`;
+		} else line += ` (原消息不可见)`;
 	}
 	if (m.quote) {
 		const q = JSON.parse(m.quote) as { text?: string };
@@ -167,71 +163,37 @@ export function renderMessageLine(
 	return `${header}${reply}:${body ? ` ${body}` : ""}`;
 }
 
-/**
- * One rendered line per event; the date separator only appears when the day changes. A vision
- * description that arrives later is appended as its own media_update line, never rewritten into
- * a message.
- */
-export function serializeMessageSegments(
+/** Render one edited message update line. */
+export function renderMessageEdit(
 	db: Database,
-	events: MessageEvent[],
-	maxMessageChars = Infinity,
-): { event: MessageEvent; text: string }[] {
-	const segments: { event: MessageEvent; text: string }[] = [];
-	const visible = new Set<number>();
-	let lastDate: string | null = null;
-	for (const event of events) {
-		if (event.kind === "message") {
-			const row = event.payload as unknown as MessageRow;
-			const day = fmtDate(row.date);
-			const separator = day !== lastDate ? `--- ${day} ---\n` : "";
-			lastDate = day;
-			segments.push({ event, text: `${separator}${renderMessageLine(db, row, visible, maxMessageChars)}` });
-			visible.add(row.message_id);
-			continue;
-		}
-		if (event.kind === "note") {
-			segments.push({
-				event,
-				text: bounded("[系统] " + (event.payload as NotePayload).text, maxMessageChars),
-			});
-			continue;
-		}
-		if (event.kind === "media_update") {
-			const payload = event.payload as MediaUpdatePayload;
-			const label =
-				payload.media_kind === "photo" ? "图片" : payload.media_kind === "sticker" ? "sticker" : payload.media_kind;
-			segments.push({
-				event,
-				text: bounded(`[media_update #${event.messageId}] [${label}: ${payload.text}]`, maxMessageChars),
-			});
-			continue;
-		}
-		const row = event.payload as unknown as MessageRow;
-		if (event.kind === "edit") {
-			const header = `[message_edit #${event.messageId}]`;
-			const anchor = row.reply_to_message_id == null ? "" : ` ↪ #${row.reply_to_message_id}`;
-			const body = bounded(
-				row.text ?? row.caption ?? "",
-				Math.max(0, maxMessageChars - header.length - anchor.length - 3),
-			);
-			const reply = renderReply(db, row, visible, Math.max(0, maxMessageChars - header.length - body.length - 3));
-			segments.push({
-				event,
-				text: `[message_edit #${event.messageId}]${reply ? `${reply}:` : ""}${body ? ` ${body}` : " [empty]"}`,
-			});
-		} else {
-			const reply = renderReply(db, row, visible).trim() || "reply metadata updated";
-			segments.push({ event, text: bounded(`[message_metadata #${event.messageId}] ${reply}`, maxMessageChars) });
-		}
-	}
-	return segments;
+	m: MessageRow,
+	visible: ReadonlySet<number> = new Set(),
+	limit = Infinity,
+): string {
+	const header = `[message_edit #${m.message_id}]`;
+	const anchor = m.reply_to_message_id == null ? "" : ` ↪ #${m.reply_to_message_id}`;
+	const body = bounded(m.text ?? m.caption ?? "", Math.max(0, limit - header.length - anchor.length - 3));
+	const reply = renderReply(db, m, visible, Math.max(0, limit - header.length - body.length - 3));
+	return `${header}${reply ? `${reply}:` : ""}${body ? ` ${body}` : " [empty]"}`;
 }
 
-/** Delta events are always appended; no existing serialized message is rewritten. */
-export function serializeMessageEvents(db: Database, events: MessageEvent[], maxMessageChars = Infinity): string {
-	return serializeMessageSegments(db, events, maxMessageChars)
-		.map((segment) => segment.text)
-		.filter(Boolean)
-		.join("\n");
+/** Render one vision description line for a message's media. */
+export function renderMediaUpdate(messageId: number, kind: string, text: string, limit = Infinity): string {
+	const label = kind === "photo" ? "图片" : kind === "sticker" ? "sticker" : kind;
+	return bounded(`[media_update #${messageId}] [${label}: ${text.trim()}]`, limit);
+}
+
+/** Render chronological canonical message rows with date separators and in-slice parent dedupe. */
+export function renderMessages(db: Database, rows: readonly MessageRow[], maxMessageChars = Infinity): string {
+	const visible = new Set<number>();
+	let lastDate: string | null = null;
+	const lines: string[] = [];
+	for (const row of rows) {
+		const day = fmtDate(row.date);
+		const separator = day !== lastDate ? `--- ${day} ---\n` : "";
+		lastDate = day;
+		lines.push(`${separator}${renderMessageLine(db, row, visible, maxMessageChars)}`);
+		visible.add(row.message_id);
+	}
+	return lines.join("\n");
 }

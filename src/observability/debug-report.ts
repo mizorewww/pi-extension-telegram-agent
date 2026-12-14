@@ -1,5 +1,4 @@
 import { type Database, getDaemonState } from "../db/db.ts";
-import { messageEventHighWater } from "../db/message-events.ts";
 import type { LogRecord } from "./log.ts";
 
 /** Read-only archive/routing facts. Pi runtime status is queried through the live /status command. */
@@ -14,11 +13,14 @@ export function buildDebugReport(
 ) {
 	const now = input.now ?? Date.now();
 	const since = now - input.sinceMs;
+	const latest = db
+		.prepare("SELECT COALESCE(MAX(message_id), 0) AS id FROM messages WHERE chat_id = ?")
+		.get(input.chatId) as { id: number };
 	return {
-		schema: 4,
+		schema: 5,
 		generated_at: new Date(now).toISOString(),
 		window_ms: input.sinceMs,
-		archive: { chat_id: input.chatId, high_water: messageEventHighWater(db, input.chatId) },
+		archive: { chat_id: input.chatId, latest_message_id: latest.id },
 		poll_offset: Number(getDaemonState(db, "update_offset") ?? "0"),
 		pending_dispatch: db.prepare("SELECT update_id, message_id, kind FROM pending_telegram_dispatch").get() ?? null,
 		logs: (input.logs ?? []).filter((record) => Date.parse(record.ts) >= since).slice(-100),

@@ -125,7 +125,9 @@ export function projectStickerNotes(messages: readonly Message[], entries: reado
 	const key = (message: Message) => `${message.timestamp}\0${contentText(message.content)}`;
 	for (const entry of entries) {
 		const note =
-			entry.kind === "telegram.input" ? ((entry.data as { stickerNote?: string } | undefined)?.stickerNote ?? "") : "";
+			entry.kind === "telegram.input" || entry.kind === "telegram.message"
+				? ((entry.data as { stickerNote?: string } | undefined)?.stickerNote ?? "")
+				: "";
 		for (const message of entry.model ?? []) {
 			if (message.role !== "user") continue;
 			const id = key(message);

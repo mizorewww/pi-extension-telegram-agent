@@ -37,7 +37,6 @@ export const CONFIG_DEFAULTS = {
 	provider_timeout_ms: 300_000,
 	provider_retries: 2,
 	raw_update_retention_days: 30,
-	message_event_retention_days: 365,
 } as const;
 export const DEFAULT_BOX_IMAGE = "tg-box:5";
 export const DEFAULT_SEMANTIC_DIMENSIONS = 768;
@@ -123,6 +122,7 @@ export const configSchema = obj({
 		}),
 	),
 	raw_update_retention_days: opt(num({ minimum: 1, maximum: 3650 })),
+	// Ignored legacy field; accepted so existing telegram.config.ts files stay valid.
 	message_event_retention_days: opt(num({ minimum: 1, maximum: 3650 })),
 	telegram_admins: opt(arr(int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), { uniqueItems: true })),
 });
@@ -171,7 +171,6 @@ export interface BotConfig {
 
 export interface RetentionConfig {
 	rawUpdateDays: number;
-	messageEventDays: number;
 }
 
 export interface AppConfig {
@@ -426,7 +425,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		tasks: raw.tasks === undefined ? null : tasksConfig(rootDir, raw.tasks),
 		retention: {
 			rawUpdateDays: raw.raw_update_retention_days ?? CONFIG_DEFAULTS.raw_update_retention_days,
-			messageEventDays: raw.message_event_retention_days ?? CONFIG_DEFAULTS.message_event_retention_days,
 		},
 		telegramAdmins: raw.telegram_admins ?? [],
 	};

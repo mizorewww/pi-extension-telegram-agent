@@ -25,13 +25,13 @@ curl -fsSL https://github.com/mizorewww/pi-extension-telegram-agent/releases/lat
 - **模型**：Pi provider、模型、reasoning 档位，以及对应的 API key 或 OAuth 登录。已有 Pi 认证可直接用于配置。
 - **Bot**：名称、人设、Pi classifier 接话判断模型（可选，如 `openrouter/google/gemini-decision-1` 或 `openrouter/~perplexity/pplx-decider-latest`）、冷却时间，以及发送、搜索、脚本和工作区工具。
 - **媒体、语义检索与任务**：hybrid 媒体描述、TinyFish key、OpenAI 兼容 `/embeddings` 模型（复用 Pi provider 认证）、研究工作流和任务并发。
-- **运行参数**：时区、上下文预算、可选独立压缩模型（`compaction_model`）、请求超时、重试、保留期，以及容器名称与资源配额。
+- **运行参数**：时区、上下文预算、可选独立压缩模型（`compaction_model`）、请求超时、重试，以及容器名称与资源配额。
 
 每个配置步骤提供当前值与默认值。最终审阅会展示将要保存的设置，凭据采用隐藏输入与脱敏显示。
 
 ## 它在群里做什么
 
-Pi Telegram Agent 把一个带有人设的 AI 成员放进 Telegram 群，一次部署对应一个 bot。群友通过 @、回复或名称邀请 bot 回应；其余消息交给一个小型 Pi classifier 判断模型决定要不要接话，它只读最近几行消息（支持图片输入的分类器还会看最近的媒体），不进入 bot 的上下文；没有配置判断模型时人类消息每条都接，其他 bot 消息默认不接以避免互聊循环。
+Pi Telegram Agent 把一个带有人设的 AI 成员放进 Telegram 群，一次部署对应一个 bot。群友通过 @、回复或名称邀请 bot 回应。配置了 Pi classifier 判断模型时，其余普通消息由分类器根据最近几行消息（支持图片输入时含近期媒体）决定是否接话。未选中接话的消息，以及 bot 忙碌或冷却期间到达的非点名普通消息，都只进入上下文，不触发回复，也不会排队留待之后再单独分类。未配置判断模型时，人类发来的新消息即使在 bot 忙碌时也会触发回复，其他 bot 的消息在此模式下不会触发，避免互聊循环。
 
 判断模型可配置任意已认证的 Pi classifier，例如 `openrouter/google/gemini-decision-1` 或 `openrouter/~perplexity/pplx-decider-latest`（使用 Pi 目录里已有的 classifier id）。标注好的判断示例属于部署数据，不进代码库：把 markdown 文件放进配置目录，用 `decider.examples_path` 指向它，仓库已在 `.gitignore` 忽略 `decider-examples*.md`。[示例 gist](https://gist.github.com/mizorewww/1dc8c6d7f2e5e563e79ed910c009bae9) 里有一套为 pplx-decider 调过的示例；在真实群聊上实测，Gemini 不带示例效果最好。
 
@@ -44,7 +44,7 @@ Pi Telegram Agent 把一个带有人设的 AI 成员放进 Telegram 群，一次
 | 编程工作区 | Pi 原生 `read`、`write`、`edit`、`bash` 在隔离容器中处理文件与数据 |
 | 后台研究 | `task` 运行工作流，`job` 执行脚本，结果回到发起对话 |
 
-Pi Durable 负责会话、持久化、队列、压缩、工具执行和任务恢复。Telegram 适配层负责群聊路由、媒体、公开发送与管理员操作。上下文压缩默认使用聊天模型（可通过 `compaction_model` 指定其他已认证模型），hybrid 媒体描述使用当前聊天模型。
+普通群消息和编辑按 Telegram 的 `update_id` 在 Pi Durable 中去重。管理命令和按钮回调不进入模型上下文。需要回复的消息在生成期间使用 `whenBusy: "steer"` 介入当前回复。Pi Durable 负责会话、持久化、队列、压缩、工具执行和任务恢复。Telegram 适配层负责群消息归档、编辑记录、媒体、轮询交接、群聊路由、公开发送与管理员操作。上下文压缩默认使用聊天模型（可通过 `compaction_model` 指定其他已认证模型），hybrid 媒体描述使用当前聊天模型。
 
 ## 使用与维护
 
@@ -81,7 +81,7 @@ Environment=NO_PROXY=localhost,127.0.0.1
 
 保存后 `sudo telegram-agent restart`。这份 drop-in 在升级重装后仍然保留。
 
-再次执行安装命令即可升级。已有配置会进入向导供你审阅；自动化部署可使用 `sudo bash /tmp/pi-telegram-agent-install.sh v1.3.1 --non-interactive`，由预检验证现有配置。
+再次执行安装命令即可升级。已有配置会进入向导供你审阅；自动化部署可使用 `sudo bash /tmp/pi-telegram-agent-install.sh v1.4.0 --non-interactive`，由预检验证现有配置。
 
 | 内容 | 位置与所有者 |
 |---|---|
@@ -91,7 +91,7 @@ Environment=NO_PROXY=localhost,127.0.0.1
 | daemon | `pi-telegram-agent` 用户、系统级 `telegram-agent.service` |
 | 工作区容器 | 独立 `tgbox` 用户的 rootless Docker（默认禁用宿主机回环映射） |
 
-每个新发布版本首次启动时开启新上下文，保留工作区、归档、已接收的待回应消息和处理游标。同版重启由 Pi 恢复。升级到 v1.3.0 前请等任务完成或取消，再备份。Pi 会升级会话库格式，旧版无法读取新库，回滚需要同时恢复升级前的程序、数据库和工作区镜像。
+每个新发布版本首次启动时开启新上下文，同版重启由 Pi 恢复。升级与重启保留工作区、群消息归档、编辑记录、媒体与轮询交接。旧的 `message_events` 表及其三个触发器会在启动时自动删除，已废弃的 `message_event_retention_days` 配置项会被忽略。升级前建议先排空进行中的对话与后台任务，再备份配置与数据库。升级过程不保证零丢失，回滚需同时恢复升级前的程序与数据库备份。
 
 备份时先运行 `sudo telegram-agent stop`，保存 `/etc/pi-telegram-agent` 与 `/var/lib/pi-telegram-agent`，再运行 `sudo telegram-agent start`。完整发布记录见 [CHANGELOG](CHANGELOG.md)。
 
