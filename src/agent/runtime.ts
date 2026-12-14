@@ -10,14 +10,7 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { AppConfig, BotConfig } from "../config.ts";
 import { type Database, groupMessage, recentGroupMessages } from "../db/db.ts";
 import { loadStickers, projectStickerNotes } from "../media/sticker-catalog.ts";
-import {
-	isStaticImageMedia,
-	isVideoMedia,
-	isVisionMedia,
-	parseMedia,
-	readVisionText,
-	VisionService,
-} from "../media/vision.ts";
+import { isVisionMedia, parseMedia, readVisionText, VisionService } from "../media/vision.ts";
 import { errorCategory, log } from "../observability/log.ts";
 import { WorkBox } from "../sandbox/box.ts";
 import { BOX_RESET_CHECK_MS, runWeeklyBoxReset } from "../sandbox/schedule.ts";
@@ -49,7 +42,6 @@ const release: string = JSON.parse(readFileSync(findPackageJSON(".", import.meta
 const RESERVE = 16_384;
 const DECIDER_MAX_MEDIA = 4;
 const DECIDER_MEDIA_WAIT_MS = 3_000;
-const FOREGROUND_VISION_WAIT_MS = 2_500;
 const FOREGROUND_IMAGE_WAIT_MS = 5_000;
 const MAX_NOTED_MEDIA = 256;
 const AMBIG = /no_retry|interrupted|restart_limit|aborted|blocked/;
@@ -308,57 +300,40 @@ export class BotRuntime {
 	}
 	private async mediaForTurn(row: MessageRow, speak: boolean, kind: "inserted" | "edited") {
 		const [notes, images] = [[] as string[], [] as ImageContent[]];
+		const maxMedia = this.config.media.mode === "hybrid" ? Math.max(0, this.config.media.maxPerTurn) : 0;
 		if (!speak) {
 			if (kind === "inserted") {
 				const n = this.cachedNote(row);
 				if (n) return { notes: [this.markNoted(row.message_id, n)], images };
-				const m = parseMedia(row.media);
-				if (this.config.media.mode === "hybrid" && m && isVisionMedia(m.kind, m.mime)) this.vision.enqueue(m);
+				if (maxMedia > 0) {
+					const m = parseMedia(row.media);
+					if (m && isVisionMedia(m.kind, m.mime)) this.vision.enqueue(m);
+				}
 			}
 			return { notes, images };
 		}
 		const rid = row.reply_to_message_id;
 		const reply = rid != null && rid !== row.message_id ? groupMessage(this.db, this.config.groupChatId, rid) : null;
 		const seen = new Set<string>();
-		let videoWaits = 0;
-		for (const item of reply ? [reply, row] : [row]) {
+		let handled = 0;
+		for (const item of reply ? [row, reply] : [row]) {
 			const n = this.cachedNote(item);
 			if (n) {
 				notes.push(this.markNoted(item.message_id, n));
 				continue;
 			}
-			if (this.config.media.mode !== "hybrid") continue;
+			if (handled >= maxMedia || images.length >= maxMedia) continue;
 			const m = parseMedia(item.media);
 			const key = m?.file_unique_id ?? m?.file_id ?? "";
 			if (!m || !isVisionMedia(m.kind, m.mime) || !key || seen.has(key)) continue;
 			seen.add(key);
-			if (isStaticImageMedia(m.kind, m.mime)) {
-				if (images.length < this.config.media.maxPerTurn) {
-					const prep = await this.vision.prepareImages(m, FOREGROUND_IMAGE_WAIT_MS);
-					if (prep?.ok && prep.images[0]) {
-						images.push(prep.images[0].image);
-						this.rememberNoted(item.message_id);
-					}
-				}
-				this.vision.enqueue(m);
-			} else if (isVideoMedia(m.kind, m.mime)) {
-				if (this.config.media.maxPerTurn > 0 && videoWaits < this.config.media.maxPerTurn) {
-					videoWaits++;
-					await this.vision.ensureVision(m, FOREGROUND_VISION_WAIT_MS);
-					const ready = this.cachedNote(item);
-					if (ready) notes.push(this.markNoted(item.message_id, ready));
-					else if (images.length < this.config.media.maxPerTurn) {
-						const cached = this.vision.peekPrepared(m);
-						if (cached) {
-							for (const img of cached.images.slice(0, this.config.media.maxPerTurn - images.length))
-								images.push(img.image);
-							this.rememberNoted(item.message_id);
-						}
-					}
-				} else {
-					this.vision.enqueue(m);
-				}
+			handled++;
+			const prep = await this.vision.prepareImages(m, FOREGROUND_IMAGE_WAIT_MS).catch(() => null);
+			if (prep?.ok && prep.images.length) {
+				for (const img of prep.images.slice(0, maxMedia - images.length)) images.push(img.image);
+				this.rememberNoted(item.message_id);
 			}
+			this.vision.enqueue(m);
 		}
 		const recentNotes: string[] = [];
 		for (const x of recentGroupMessages(this.db, this.config.groupChatId, 6, row.message_id - 1)) {
