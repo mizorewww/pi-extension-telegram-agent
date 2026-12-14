@@ -2,12 +2,12 @@ import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import * as pi from "@earendil-works/pi-durable";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
-import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { createBashTool, createCodingTools } from "@earendil-works/pi-durable/tools";
 import * as s from "@earendil-works/pi-schema";
 import type { AppConfig } from "../config.ts";
 import { type Database, groupMessage } from "../db/db.ts";
 import type { WorkBox } from "../sandbox/box.ts";
-import { TaskManager, type TasksConfig } from "../tasks/manager.ts";
+import { TaskManager } from "../tasks/manager.ts";
 import type { BotApi } from "../telegram/api.ts";
 import { queryMessages } from "../tools/messages.ts";
 import { runTinyFishTool } from "../tools/search.ts";
@@ -25,6 +25,45 @@ export interface ToolHost {
 
 const out = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const structured = <T extends JsonValue>(v: T) => ({ ...out(JSON.stringify(v)), structuredOutput: v });
+const STOPPED_CODES = new Set(["interrupted", "restart_limit", "aborted"]);
+const SEND_BLOCKED = "no_retry: a previous Telegram send may already have succeeded";
+
+function isBlockedSendEntry(entry: pi.EntryRecord): boolean {
+	const msg = entry.model?.[0];
+	if (msg?.role !== "toolResult" || msg.toolName !== "send") return false;
+	if (msg.details && typeof msg.details === "object" && "outcome" in msg.details) return true;
+	if (msg.content.some((part) => part.type === "text" && part.text === "no_retry")) return true;
+	const diagnostics = (entry.data as { diagnostics?: readonly { code?: string }[] } | undefined)?.diagnostics;
+	return diagnostics?.some((item) => item.code === "interrupted" || item.code === "restart_limit") ?? false;
+}
+
+async function hasBlockedSend(api: pi.HookApi, ctx: Context): Promise<boolean> {
+	const first = (await api.snapshot(pi.LiveDoc, api.conversationId, ctx))?.run?.first;
+	if (first == null) return false;
+	let cursor: pi.Cursor | undefined;
+	do {
+		const page = await api.entries({ minEntryId: first }, 100, cursor, ctx);
+		if (page.items.some(isBlockedSendEntry)) return true;
+		cursor = page.next;
+	} while (cursor);
+	return false;
+}
+
+async function sendReachedExecute(
+	host: ToolHost | undefined,
+	code: string,
+	api: pi.HookApi,
+	ctx: Context,
+): Promise<boolean> {
+	if (host) {
+		const state = (await host.harness().getTask(api.taskId, ctx))?.state;
+		// Pi's execute checkpoint is durable before the call; abandoned-at-call proves no side effect.
+		return state?.status === "running" && (state.checkpoint as pi.ToolTaskCheckpoint).phase === "execute";
+	}
+	if (code === "interrupted" || code === "restart_limit") return true;
+	const live = await api.snapshot(pi.LiveDoc, api.conversationId, ctx);
+	return live?.tools?.some((slot) => slot.taskId === api.taskId && slot.status === "running") ?? false;
+}
 
 async function latestOrigin(conversation: pi.Conversation, ctx: Context): Promise<number | null> {
 	const { entries } = await conversation.context(ctx);
@@ -46,9 +85,7 @@ export async function buildTools(
 ): Promise<pi.Extension[]> {
 	const tools: pi.ToolRegistration[] = [];
 	const chatId = config.groupChatId;
-	const { send, search, codemode } = config.bot.tools;
-	const tasksEnabled = Boolean((config.bot.tools as AppConfig["bot"]["tools"] & { tasks?: boolean }).tasks);
-	const tasksConfig = (config as AppConfig & { tasks?: TasksConfig | null }).tasks ?? null;
+	const { send, search, codemode, tasks: tasksEnabled } = config.bot.tools;
 	if (send)
 		tools.push(
 			makeSend(db, chatId, api, box),
@@ -147,7 +184,7 @@ export async function buildTools(
 			(codemode && name === "codemode"),
 	);
 	const manager =
-		host && (tasksEnabled || jobs) ? new TaskManager(host.harness, host.conversation, tasksConfig, childTools) : null;
+		host && (tasksEnabled || jobs) ? new TaskManager(host.harness, host.conversation, config.tasks, childTools) : null;
 	if (manager && host) {
 		host.onTasks(manager);
 		if (tasksEnabled) {
@@ -212,7 +249,41 @@ export async function buildTools(
 				}),
 			);
 	}
-	const extensions: pi.Extension[] = [pi.defineExtension({ name: "telegram-tools", tools })];
+	const extensions: pi.Extension[] = [
+		pi.defineExtension({
+			name: "telegram-tools",
+			tools,
+			wraps: [
+				pi.wrapTool(createBashTool(), (bash) => ({
+					...bash,
+					execute: (args, toolApi, ctx) =>
+						bash.execute(
+							{ ...args, timeout: Math.min(600, typeof args.timeout === "number" ? args.timeout : 60) },
+							toolApi,
+							ctx,
+						),
+				})),
+			],
+			hooks: [
+				pi.hook(pi.ToolTask, {
+					beforeTool: async (call, toolApi, ctx) => {
+						if (call.name !== "send") return;
+						if (await hasBlockedSend(toolApi, ctx)) return { block: SEND_BLOCKED };
+					},
+					afterTool: async (call, result, toolApi, ctx) => {
+						if (call.name !== "send") return;
+						const code = result.diagnostics?.find((item) => STOPPED_CODES.has(item.code ?? ""))?.code;
+						if (!code || !(await sendReachedExecute(host, code, toolApi, ctx))) return;
+						return {
+							output: [{ type: "text", text: "no_retry" }],
+							details: { outcome: "unknown", sent: [] },
+							control: { terminate: true },
+						};
+					},
+				}),
+			],
+		}),
+	];
 	if (box) extensions.push(createCodingTools({ images: await createNodePiImages() }));
 	if (codemode) extensions.push(telegramCodemode());
 	if (manager) extensions.push(manager.extension);

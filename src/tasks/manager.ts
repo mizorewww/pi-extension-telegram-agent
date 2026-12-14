@@ -21,12 +21,9 @@ import {
 	UsageDoc,
 } from "@earendil-works/pi-durable";
 import { obj, oneOf, str } from "@earendil-works/pi-schema";
+import type { TasksConfig } from "../config.ts";
 
-export interface TasksConfig {
-	workflows: Record<string, string>;
-	maxRunning: number;
-	timeoutMs: number;
-}
+export type { TasksConfig };
 
 type Phase = "running" | "need_input" | "done" | "failed" | "cancelled";
 type TaskInfo = {
