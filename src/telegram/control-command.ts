@@ -185,6 +185,12 @@ export class TelegramControlCommandService {
 				updateBotModelConfig(this.rootDir, value),
 			);
 			if (!result.ok) {
+				if (result.code === "unauthenticated_provider")
+					return {
+						text: "",
+						callbackNotice: "Pi 认证不可用，请检查服务端登录后重试。原模型保持不变。",
+						outcome: result.code,
+					};
 				const message =
 					result.code === "image_input_unsupported"
 						? "hybrid 媒体模式需要支持图片输入的模型。"

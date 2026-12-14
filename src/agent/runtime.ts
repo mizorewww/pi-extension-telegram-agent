@@ -5,7 +5,13 @@ import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { estimateContextTokens, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { clampThinkingLevel, contentText } from "@earendil-works/pi-ai";
-import { chatModelIssue, createInstalledPiModelRuntime, preflightBotModels, refreshCatalog } from "./model-runtime.ts";
+import {
+	classifyPiProviderFailure,
+	chatModelIssue,
+	createInstalledPiModelRuntime,
+	preflightBotModels,
+	refreshCatalog,
+} from "./model-runtime.ts";
 import { createPiVisionExecutor } from "../media/vision.ts";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
@@ -218,6 +224,9 @@ export class BotRuntime {
 								if (scale >= 0.25 && scale <= 4) this.tokenScale = scale;
 							}
 							log.info("agent", "response", {
+								...(message.stopReason === "error"
+									? { category: classifyPiProviderFailure(message.errorMessage) }
+									: {}),
 								outcome: message.stopReason,
 								input_tokens: message.usage.input,
 								output_tokens: message.usage.output,
@@ -800,6 +809,12 @@ export class BotRuntime {
 		try {
 			const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
 			if (live?.run || live?.compactions?.length || (await this.tasksBusy())) return { ok: false, code: "busy" };
+			// A configured OAuth account may already have lost its refresh token. Ask Pi to
+			// resolve it before replacing the working model or resetting its transcript.
+			if (this.models.isUsingOAuth(provider) && process.env.PI_OFFLINE === undefined) {
+				const auth = await this.models.getAuth(model, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+				if (!auth) return { ok: false, code: "unauthenticated_provider" };
+			}
 			write = persist(selection);
 			const epoch =
 				provider === this.bot.provider && modelId === this.bot.model
