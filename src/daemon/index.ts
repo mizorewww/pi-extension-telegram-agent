@@ -19,7 +19,7 @@ import { pruneMediaCache } from "../media/lifecycle.ts";
 import { inspectVideoTranscoder } from "../media/video-frames.ts";
 import { createPiVisionExecutor } from "../media/vision.ts";
 import { VisionScheduler } from "../media/vision-scheduler.ts";
-import { errorCategory, log } from "../observability/log.ts";
+import { errorCategory, log, useDaemonLog } from "../observability/log.ts";
 import { BOX_RESET_CHECK_MS, runWeeklyBoxReset } from "../sandbox/schedule.ts";
 import { resolveEmbeddingEndpoint, SemanticIndex } from "../tools/semantic.ts";
 import { BotApi } from "../telegram/api.ts";
@@ -35,6 +35,7 @@ import { Poller } from "../telegram/poller.ts";
 
 // systemd is the only supervisor and keeps a single copy of this process.
 const config = loadConfig();
+if (process.env.TG_STATE_DIR) useDaemonLog(join(config.dataDir, "daemon.log"));
 process.env.TZ = config.timezone;
 const videoTranscoder = inspectVideoTranscoder();
 // Frame sampling feeds video descriptions.

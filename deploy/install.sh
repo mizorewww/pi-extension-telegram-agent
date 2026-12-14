@@ -92,7 +92,6 @@ fi
 usermod -aG tgbox "$service_user"
 install -d -o "$service_user" -g "$service_user" -m 0700 "$config" "$state"
 as_service mkdir -p "$config/personas" "$state/pi-agent"
-as_service touch "$state/daemon.log"
 }
 step 2 "配置独立账户与目录" 20 prepare_host
 
@@ -197,10 +196,10 @@ activated_at=$(date +%s)
 systemctl enable --now telegram-agent.service
 for ((i=0;i<120;i++)); do
   pid=$(systemctl show telegram-agent.service --property MainPID --value)
-  if [[ $pid != 0 ]] && "$node" --input-type=module - "$state/daemon.log" "$pid" "$activated_at" <<'JS'
-import { readFileSync } from 'node:fs';
+  if [[ $pid != 0 ]] && "$node" --input-type=module - "$state/daemon.log" "$pid" "$activated_at" "$release/dist/src/observability/log.js" <<'JS'
+const {readStructuredLogTail}=await import(process.argv[5]);
 try {
- const records=readFileSync(process.argv[2], 'utf8').trim().split('\n').flatMap(line=>{try{return [JSON.parse(line)];}catch{return [];}})
+ const records=readStructuredLogTail(process.argv[2], 256*1024, 1000)
    .filter(r=>r.fields?.pid===Number(process.argv[3])&&Date.parse(r.ts)>=Number(process.argv[4])*1000);
  const ready=records.find(r=>r.component==='daemon'&&r.event==='ready');
  const connected=records.some(r=>r.component==='telegram_poller'&&r.event==='connected');

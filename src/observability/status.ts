@@ -71,7 +71,7 @@ export function renderBotStatus(bot: BotConfig, runtime: RuntimeControlSnapshot)
 		`模型：${runtime.provider}/${runtime.model} · reasoning ${runtime.reasoningEffort}`,
 		`当前上下文：${runtime.currentContextTokens == null ? "—" : integer(runtime.currentContextTokens)} / ${integer(runtime.contextWindow)}`,
 		`上下文构成：\n${renderComposition(runtime.context, runtime.contextWindow)}`,
-		`Pi 累计：prompt ${integer(prompt)} · output ${integer(sum("output"))} · $${formatUsdCost(cost)}`,
+		`Pi Harness 用量（不含接话、媒体描述及自定义摘要）\nprompt ${integer(prompt)} · output ${integer(sum("output"))} · $${formatUsdCost(cost)}`,
 		`缓存：${cache} · R ${integer(sum("cacheRead"))} · W ${integer(sum("cacheWrite"))}`,
 		`接话：${runtime.decider ? `${runtime.decider.provider}/${runtime.decider.model} ≥ ${runtime.decider.threshold}` : "每条都接"} · 冷却 ${integer(runtime.cooldownMs)} ms`,
 		`最近压缩：${runtime.lastCompact ? `${runtime.lastCompact.outcome} · ${new Date(runtime.lastCompact.at).toLocaleString("en-GB")}` : "—"}`,

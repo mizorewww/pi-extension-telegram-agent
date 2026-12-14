@@ -1,4 +1,4 @@
-import { openSync, closeSync, readSync, existsSync, statSync, renameSync, rmSync, chmodSync } from "node:fs";
+import { appendFileSync, openSync, closeSync, readSync, existsSync, statSync, renameSync } from "node:fs";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 export type LogFields = Readonly<Record<string, unknown>>;
@@ -94,7 +94,7 @@ let sink: LogSink = (line) => {
 	process.stdout.write(line);
 };
 
-/** Test seam and foreground embedding hook. Production keeps the stdout JSONL sink. */
+/** Foreground tools default to stdout. The daemon and tests use their own sinks. */
 export function setLogSink(next: LogSink): () => void {
 	const previous = sink;
 	sink = next;
@@ -123,15 +123,22 @@ export function errorCategory(error: unknown): string {
 	return typeof error === "string" ? "string_error" : "unknown_error";
 }
 
-/** systemd ExecStartPre: fixed 8 MiB / three archives, private permissions. */
-export function rotateLogFile(logPath: string): void {
-	if (existsSync(logPath) && statSync(logPath).size >= 8 * 1024 * 1024) {
-		rmSync(`${logPath}.3`, { force: true });
-		for (let index = 2; index >= 1; index--)
-			if (existsSync(`${logPath}.${index}`)) renameSync(`${logPath}.${index}`, `${logPath}.${index + 1}`);
-		renameSync(logPath, `${logPath}.1`);
-	}
-	for (const suffix of ["", ".1", ".2", ".3"]) if (existsSync(logPath + suffix)) chmodSync(logPath + suffix, 0o600);
+/** A single daemon writes this file. Reopen by name after rotation so tail -F follows it. */
+export function useDaemonLog(logPath: string) {
+	let bytes = Infinity;
+	setLogSink((line) => {
+		if (bytes >= 8 * 1024 * 1024) {
+			bytes = existsSync(logPath) ? statSync(logPath).size : 0;
+			if (bytes >= 8 * 1024 * 1024) {
+				for (let index = 2; index >= 1; index--)
+					if (existsSync(`${logPath}.${index}`)) renameSync(`${logPath}.${index}`, `${logPath}.${index + 1}`);
+				renameSync(logPath, `${logPath}.1`);
+				bytes = 0;
+			}
+		}
+		appendFileSync(logPath, line, { mode: 0o600 });
+		bytes += Buffer.byteLength(line);
+	});
 }
 
 export function readStructuredLogTail(logPath: string, maxBytes = 64 * 1024, maxRecords = 100): LogRecord[] {
