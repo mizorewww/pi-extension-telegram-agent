@@ -12,7 +12,7 @@ import { runTinyFishTool } from "../tools/search.ts";
 import { addCron, describeCrons, removeCron } from "./cron.ts";
 import { telegramCodemode } from "./extensions/codemode.ts";
 import { makeSend } from "./send.ts";
-import { messagesToolWithSemantic } from "./tools.ts";
+import { messagesTool } from "./tools.ts";
 
 const out = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const structured = <T extends JsonValue>(v: T) => ({ ...out(JSON.stringify(v)), structuredOutput: v });
@@ -63,7 +63,7 @@ export async function buildTools(db: Database, config: AppConfig, api: BotApi, b
 	if (codemode)
 		tools.push(
 			pi.defineTool({
-				...messagesToolWithSemantic(),
+				...messagesTool(),
 				callers: ["model", "tools"],
 				replay: "safe",
 				execute: async (a) => structured(queryMessages(db, chatId, a)),

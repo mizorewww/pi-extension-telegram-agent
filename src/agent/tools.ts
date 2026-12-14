@@ -1,4 +1,4 @@
-import { arr, bool, int, nullable, num, obj, oneOf, opt, type Static, str, union } from "@earendil-works/pi-schema";
+import { arr, bool, int, nullable, obj, oneOf, opt, type Static, str, union } from "@earendil-works/pi-schema";
 
 const ni = () => nullable(int());
 const ns = () => nullable(str());
@@ -14,7 +14,6 @@ const PARAMETERS = obj({
 	text_contains: opt(str({ minLength: 1 })),
 	order: opt(oneOf(["desc", "asc", "relevance"])),
 	limit: opt(int({ minimum: 1, maximum: 2000, default: 100 })),
-	semantic: opt(str({ minLength: 1, maxLength: 500 })),
 });
 const ROW = obj({
 	id: int(),
@@ -28,13 +27,12 @@ const ROW = obj({
 	forwarded: bool(),
 	media: nullable(obj({ kind: str(), description: ns(), file_name: ns(), file_size: ni() })),
 });
-const MATCH = obj({ first_id: int(), last_id: int(), score: num(), in_rows: bool() });
-const OUTPUT = obj({ rows: arr(ROW), next_before_id: ni(), next_after_id: ni(), matches: opt(arr(MATCH)) });
+const OUTPUT = obj({ rows: arr(ROW), next_before_id: ni(), next_after_id: ni() });
 
 export type MessagesParams = Static<typeof PARAMETERS>;
-export const messagesToolWithSemantic = () => ({
+export const messagesTool = () => ({
 	name: "tg_messages" as const,
-	description: "查询本群归档消息（排除控制命令），支持时间、发送者、媒体与关键词过滤（semantic 运行时已禁用）。",
+	description: "查询本群归档消息（排除控制命令），支持时间、发送者、媒体与关键词过滤。",
 	parameters: PARAMETERS,
 	structuredOutputSchema: OUTPUT,
 });

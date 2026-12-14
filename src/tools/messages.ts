@@ -3,7 +3,7 @@ import type { Database } from "../db/db.ts";
 
 export class MessageQueryError extends Error {}
 export type MessageQuery = Partial<
-	Record<"since" | "until" | "text_contains" | "semantic" | "has_media" | "order", string> &
+	Record<"since" | "until" | "text_contains" | "has_media" | "order", string> &
 		Record<"before_id" | "after_id" | "reply_to" | "limit", number> & { ids: number[]; sender: number | string }
 >;
 type Row = Record<"message_id" | "date" | "is_bot", number> &
@@ -34,7 +34,6 @@ function toDto(r: Row) {
 	);
 }
 export function queryMessages(db: Database, chatId: number, q: MessageQuery) {
-	if (q.semantic) throw new MessageQueryError("semantic search unavailable; use text_contains");
 	const where = ["m.chat_id=?", "c.message_id IS NULL"];
 	const args: (string | number)[] = [chatId];
 	const add = (c: string, ...v: (string | number)[]) => where.push(c) && args.push(...v);

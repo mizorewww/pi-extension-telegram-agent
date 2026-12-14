@@ -7,7 +7,7 @@ import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-work
 import { createRegistry, defineExtension, defineTool, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
 import { telegramCodemode } from "../src/agent/extensions/codemode.ts";
-import { messagesToolWithSemantic } from "../src/agent/tools.ts";
+import { messagesTool } from "../src/agent/tools.ts";
 
 async function runScript(code: string) {
 	const models = createModels();
@@ -49,14 +49,26 @@ async function runScript(code: string) {
 					},
 				}),
 				defineTool({
-					...messagesToolWithSemantic(),
+					...messagesTool(),
 					callers: ["model", "tools"],
 					execute: async () => {
 						const payload = {
-							rows: [],
+							rows: [
+								{
+									id: 10,
+									date: "2026-01-01 00:00:00",
+									ts: 1767225600,
+									edited: false,
+									sender: { id: 1, name: "Alice", username: "alice", alias: null, is_bot: false },
+									text: "topic",
+									reply_to: null,
+									quote: null,
+									forwarded: false,
+									media: null,
+								},
+							],
 							next_before_id: null,
 							next_after_id: null,
-							matches: [{ first_id: 10, last_id: 20, score: 0.875, in_rows: false }],
 						};
 						return { output: [{ type: "text", text: JSON.stringify(payload) }], structuredOutput: payload };
 					},
@@ -89,7 +101,7 @@ async function runScript(code: string) {
 
 test("code mode has no host or model APIs and cannot call model-only tools", { timeout: 30_000 }, async () => {
 	const result = await runScript(
-		"const sem = await tools.tg_messages({ semantic: 'topic' }); return [typeof fetch, typeof process, typeof require, typeof Bun, typeof models, 'private' in tools, await tools.probe({}), sem.matches[0].in_rows].join(',')",
+		"const res = await tools.tg_messages({ text_contains: 'topic' }); return [typeof fetch, typeof process, typeof require, typeof Bun, typeof models, 'private' in tools, await tools.probe({}), res.rows[0].sender.is_bot].join(',')",
 	);
 	assert.match(result.text, /undefined,undefined,undefined,undefined,undefined,false,pong,false/);
 });
