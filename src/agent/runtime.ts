@@ -21,6 +21,7 @@ import {
 	hook,
 	InboxDoc,
 	LiveDoc,
+	type Tx,
 	type Conversation,
 	type EntryRecord,
 } from "@earendil-works/pi-durable";
@@ -186,7 +187,7 @@ export class BotRuntime {
 			conversation: () => this.conversation,
 			allowedReactions: () => this.reactions,
 			currentMessage: (_api, ctx) => this.currentMessage(ctx),
-			recordSend: (ctx) => this.recordSend(ctx),
+			recordSend: (tx) => this.recordSend(tx),
 			resetBox: (reason) => this.resetBox(reason),
 		});
 		this.tasks = tools.tasks;
@@ -632,21 +633,19 @@ export class BotRuntime {
 		}, ctx);
 	}
 
-	private async recordSend(ctx: Context): Promise<void> {
-		await this.conversation.commit(async (tx) => {
-			const state = await tx.doc(TelegramState, this.conversation.id);
-			const inbox = await tx.doc(InboxDoc, this.conversation.id);
-			const queued = new Set(
-				inbox.items.flatMap((item) => {
-					if (item.mode === "write") return [];
-					const id = (item.entry?.data as { messageId?: number } | undefined)?.messageId;
-					return id == null ? [] : [String(id)];
-				}),
-			);
-			for (const id of Object.keys(state.pending)) {
-				if (!queued.has(id)) delete state.pending[id];
-			}
-		}, ctx);
+	private async recordSend(tx: Tx): Promise<void> {
+		const state = await tx.doc(TelegramState, this.conversation.id);
+		const inbox = await tx.doc(InboxDoc, this.conversation.id);
+		const queued = new Set(
+			inbox.items.flatMap((item) => {
+				if (item.mode === "write") return [];
+				const id = (item.entry?.data as { messageId?: number } | undefined)?.messageId;
+				return id == null ? [] : [String(id)];
+			}),
+		);
+		for (const id of Object.keys(state.pending)) {
+			if (!queued.has(id)) delete state.pending[id];
+		}
 	}
 
 	private async repairReply(ctx: Context) {

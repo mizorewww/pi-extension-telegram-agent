@@ -16,6 +16,7 @@ import {
 	type Extension,
 	type Harness,
 	type ToolExecutionApi,
+	type Tx,
 	type ToolRegistration,
 	type ToolTaskCheckpoint,
 } from "@earendil-works/pi-durable";
@@ -49,7 +50,6 @@ export interface BotRuntimeToolHost {
 	bot: BotConfig;
 	config: AppConfig;
 	api: BotApi;
-	videoTranscoder: boolean;
 	box: WorkBox | null;
 	/** Present when semantic recall is configured; tg_messages then offers semantic search. */
 	semantic?: SemanticIndex;
@@ -57,7 +57,7 @@ export interface BotRuntimeToolHost {
 	conversation(): Conversation;
 	allowedReactions(): ReadonlySet<string> | null;
 	currentMessage(api: ToolExecutionApi, context: Context): Promise<number | null>;
-	recordSend(context: Context): Promise<void>;
+	recordSend(tx: Tx): Promise<void>;
 	resetBox(reason: "tool"): Promise<void>;
 }
 
@@ -72,6 +72,18 @@ const SendCount = defineDoc<{ run: number; count: number; blocked: boolean }>({
 });
 const output = (text: string) => ({ output: [{ type: "text" as const, text }] });
 const structured = (value: JsonValue) => ({ ...output(JSON.stringify(value)), structuredOutput: value });
+
+async function receipt(host: BotRuntimeToolHost, taskId: number, blocked: boolean, context: Context) {
+	const conversation = host.conversation();
+	await conversation.commit(async (tx) => {
+		if (blocked) {
+			const state = await tx.doc(SendCount, conversation.id);
+			state.run = (await tx.doc(LiveDoc, conversation.id)).run?.first ?? taskId;
+			state.blocked = true;
+		}
+		await host.recordSend(tx);
+	}, context);
+}
 
 async function send(host: BotRuntimeToolHost, params: SendParams, api: ToolExecutionApi, context: Context) {
 	if (params.message || params.rich || params.sticker || params.files?.length) {
@@ -100,7 +112,7 @@ async function send(host: BotRuntimeToolHost, params: SendParams, api: ToolExecu
 	if ("outcome" in result.details || result.details.sent.length) {
 		// A failed local receipt cannot make a committed/unknown Telegram create retryable.
 		try {
-			await host.recordSend(context);
+			await receipt(host, api.taskId, "outcome" in result.details, context);
 		} catch {
 			log.warn("agent", "send_receipt_failed", { category: "local_failure" });
 		}
@@ -130,13 +142,19 @@ export async function buildBotRuntimeTools(
 	host: BotRuntimeToolHost,
 ): Promise<{ extensions: Extension[]; tasks: TaskManager | null }> {
 	const tools: ToolRegistration[] = [];
+	// Nested codemode calls may run concurrently even for a sequential model tool.
+	let sending: Promise<unknown> = Promise.resolve();
 	if (host.bot.tools.send)
 		tools.push(
 			defineTool({
 				...(host.box ? sendToolWithFiles() : TOOL_DEFS[0]),
 				executionMode: "sequential",
 				replay: "unsafe",
-				execute: (args, api, context) => send(host, args, api, context),
+				execute: (args, api, context) => {
+					const result = sending.then(() => send(host, args, api, context));
+					sending = result.catch(() => {});
+					return result;
+				},
 			}),
 			defineTool({
 				...CRON_TOOL_DEF,
@@ -299,22 +317,13 @@ export async function buildBotRuntimeTools(
 						// Pi's execute checkpoint is durable before the call; abandoned-at-call proves no side effect.
 						const interrupted =
 							state?.status === "running" && (state.checkpoint as ToolTaskCheckpoint).phase === "execute";
-						if (!interrupted && !result.output?.some((item) => item.type === "text" && item.text === "no_retry"))
-							return;
-						await host.conversation().commit(async (tx) => {
-							const run = (await tx.doc(LiveDoc, api.conversationId)).run?.first ?? api.taskId;
-							const state = await tx.doc(SendCount, api.conversationId);
-							state.run = run;
-							state.blocked = true;
-						}, context);
-						await host.recordSend(context);
-						return interrupted
-							? {
-									output: [{ type: "text", text: "no_retry" }],
-									details: { outcome: "unknown", sent: [] },
-									control: { terminate: true },
-								}
-							: result;
+						if (!interrupted) return;
+						await receipt(host, api.taskId, true, context);
+						return {
+							output: [{ type: "text", text: "no_retry" }],
+							details: { outcome: "unknown", sent: [] },
+							control: { terminate: true },
+						};
 					},
 				}),
 			],
