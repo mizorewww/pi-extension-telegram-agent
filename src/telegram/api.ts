@@ -11,6 +11,7 @@ type Msg = Record<string, unknown>;
 type FileInfo = { file_id: string; file_unique_id: string; file_path?: string };
 type BotCmd = { command: string; description: string };
 type ReactionArg = Parameters<Api["setMessageReaction"]>[2];
+type RichMessageArg = Parameters<Api["sendRichMessage"]>[1];
 export type InlineKeyboardMarkup = { inline_keyboard: { text: string; callback_data: string }[][] };
 export type UploadFile = { field: string; name: string; bytes: Uint8Array };
 type FileArg = Omit<UploadFile, "field">;
@@ -55,10 +56,16 @@ export class BotApi {
 		);
 	setMyCommands = (commands: readonly BotCmd[]) =>
 		this.run<true>(() => this.g.setMyCommands(commands, undefined, sig(10_000)));
-	sendMessage = (c: number, text: string, r?: number, m?: InlineKeyboardMarkup) =>
-		this.run<Msg>(() => this.g.sendMessage(c, text, { ...reply(r), ...(m ? { reply_markup: m } : {}) }, sig(10_000)));
-	sendMessageWithHtml = (c: number, text: string, r?: number) =>
-		this.run<Msg>(() => this.g.sendMessage(c, text, { parse_mode: "HTML", ...reply(r) }, sig(10_000)));
+	sendMessage = (c: number, text: string, r?: number, m?: InlineKeyboardMarkup, s?: AbortSignal) =>
+		this.run<Msg>(() =>
+			this.g.sendMessage(c, text, { ...reply(r), ...(m ? { reply_markup: m } : {}) }, sig(10_000, s)),
+		);
+	sendMessageWithHtml = (c: number, text: string, r?: number, s?: AbortSignal) =>
+		this.run<Msg>(() => this.g.sendMessage(c, text, { parse_mode: "HTML", ...reply(r) }, sig(10_000, s)));
+	sendRichMessage = (c: number, markdown: string, r?: number, s?: AbortSignal) => {
+		const rich: RichMessageArg = { markdown };
+		return this.run<Msg>(() => this.g.sendRichMessage(c, rich, reply(r), sig(10_000, s)));
+	};
 	sendSticker = (c: number, sticker: string, r?: number) =>
 		this.run<Msg>(() => this.g.sendSticker(c, sticker, reply(r), sig(10_000)));
 	editMessageText = (c: number, id: number, text: string, reply_markup: InlineKeyboardMarkup) =>

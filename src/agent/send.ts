@@ -42,13 +42,39 @@ const is4xx = (e: unknown) => {
 	);
 };
 
-async function sendText(api: BotApi, chatId: number, md: string, replyTo?: number) {
+const isAbort = (e: unknown) => e instanceof Error && (e.name === "AbortError" || e.name === "TimeoutError");
+
+const METHOD_UNSUPPORTED_RE =
+	/(?:unknown|unsupported)\s+method|method\s+(?:not\s+(?:found|available)|(?:is\s+)?not\s+supported)/i;
+const FEATURE_UNSUPPORTED_RE = /not\s+implemented|(?:^|[\s:_])(?:unsupported|not[\s_-]?supported)(?:$|[\s:._,])/i;
+const ENTITY_NOT_FOUND_RE =
+	/\b(?:chat|user|file|bot|token|message to (?:be )?repl(?:y|ied)|reply message)\s+not\s+found\b/i;
+const isUnsupportedMsg = (msg: string) => METHOD_UNSUPPORTED_RE.test(msg) || FEATURE_UNSUPPORTED_RE.test(msg);
+
+function isRichUnsupported(e: unknown, signal?: AbortSignal): boolean {
+	if (signal?.aborted || isAbort(e) || !is4xx(e)) return false;
+	const { code, description, message } = e as { code: number; description?: unknown; message?: unknown };
+	if (code === 401 || code === 403) return false;
+	const msg = String(description ?? message ?? "");
+	if (code === 404) {
+		const unsupported = !msg || /\bnot\s+found\b/i.test(msg) || isUnsupportedMsg(msg);
+		return unsupported && !ENTITY_NOT_FOUND_RE.test(msg);
+	}
+	return code === 400 && isUnsupportedMsg(msg);
+}
+
+async function sendText(api: BotApi, chatId: number, md: string, replyTo?: number, signal?: AbortSignal) {
 	try {
-		return await api.sendMessageWithHtml(chatId, toHtml(md) || md, replyTo);
+		return signal
+			? await api.sendMessageWithHtml(chatId, toHtml(md) || md, replyTo, signal)
+			: await api.sendMessageWithHtml(chatId, toHtml(md) || md, replyTo);
 	} catch (e) {
 		const msg = String((e as { description?: string }).description ?? (e as Error)?.message ?? "");
-		if (!is4xx(e) || (e as { code?: number }).code !== 400 || !/parse|entit/i.test(msg)) throw e;
-		return await api.sendMessage(chatId, md, replyTo);
+		const code = (e as { code?: number }).code;
+		if (signal?.aborted || isAbort(e) || !is4xx(e) || code !== 400 || !/parse|entit/i.test(msg)) throw e;
+		return signal
+			? await api.sendMessage(chatId, md, replyTo, undefined, signal)
+			: await api.sendMessage(chatId, md, replyTo);
 	}
 }
 
@@ -81,7 +107,8 @@ export function makeSend(db: Database, chatId: number, api: BotApi, box: WorkBox
 				throw new Error(`reply_to #${p.reply_to} invalid`);
 			if (p.message && (!p.message.trim() || [...p.message].length > 4096))
 				throw new Error("message must be 1..4096 chars");
-			if (p.rich && !p.rich.trim()) throw new Error("empty rich message");
+			if (p.rich && (!p.rich.trim() || [...p.rich].length > 32768))
+				throw new Error("rich message must be 1..32768 chars");
 
 			const stickerId = p.sticker
 				? ((db.prepare(STICKER_SQL).get(p.sticker) as { file_id: string } | undefined)?.file_id ?? null)
@@ -116,13 +143,24 @@ export function makeSend(db: Database, chatId: number, api: BotApi, box: WorkBox
 
 			try {
 				if (p.rich) {
-					for (let i = 0; i < p.rich.length; ) {
-						const chunk = truncateWellFormed(p.rich.slice(i), 3800);
-						record(await sendText(api, chatId, chunk, replyTo()));
-						i += chunk.length;
+					try {
+						const raw = ctx.abortSignal
+							? await api.sendRichMessage(chatId, p.rich, p.reply_to, ctx.abortSignal)
+							: await api.sendRichMessage(chatId, p.rich, p.reply_to);
+						record(raw);
+					} catch (e) {
+						if (!isRichUnsupported(e, ctx.abortSignal)) throw e;
+						const rest = p.rich.trim().toWellFormed();
+						for (let i = 0; i < rest.length; ) {
+							ctx.abortSignal?.throwIfAborted();
+							const chunk = truncateWellFormed(rest.slice(i), 3800);
+							i += chunk.length;
+							if (!chunk.trim()) continue;
+							record(await sendText(api, chatId, chunk, replyTo(), ctx.abortSignal));
+						}
 					}
 				} else if (p.message) {
-					record(await sendText(api, chatId, p.message, p.reply_to));
+					record(await sendText(api, chatId, p.message, p.reply_to, ctx.abortSignal));
 				}
 				for (const kind of ["photo", "document"] as const) {
 					if (!media[kind].length) continue;
@@ -130,7 +168,7 @@ export function makeSend(db: Database, chatId: number, api: BotApi, box: WorkBox
 				}
 				if (stickerId) record(await api.sendSticker(chatId, stickerId, p.reply_to));
 			} catch (err) {
-				if (!sent.length && is4xx(err)) throw err;
+				if (!sent.length && !ctx.abortSignal?.aborted && is4xx(err)) throw err;
 				return noRetry(sent.length ? "partial" : "unknown", sent);
 			}
 
