@@ -104,6 +104,6 @@ npm run check
 npm run lint
 ```
 
-测试覆盖 cache 协议、网络边界、沙箱、搜索和管理员权限。发布流程在 Linux x64 上校验 worker、Wasm、SQLite 与 Pi 执行环境，然后生成安装包和校验文件。
+测试覆盖贴纸投影、网络边界、沙箱、搜索和管理员权限。发布流程在 Linux x64 上校验 worker、Wasm、SQLite 与 Pi 执行环境，然后生成安装包和校验文件。
 
 欢迎提交 [Issue](https://github.com/mizorewww/pi-extension-telegram-agent/issues) 和 Pull Request。问题报告可附版本、复现步骤与脱敏后的 `telegram-agent debug` 输出。项目采用 [BSD 2-Clause License](LICENSE)。

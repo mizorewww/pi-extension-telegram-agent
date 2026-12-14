@@ -6,7 +6,7 @@
 import { setImmediate, setTimeout as sleep } from "node:timers/promises";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { SemanticConfig } from "../config.ts";
-import { sha256Short } from "../agent/prompt.ts";
+import { createHash } from "node:crypto";
 import { transaction, type Database } from "../db/db.ts";
 import { errorCategory, log } from "../observability/log.ts";
 
@@ -76,7 +76,9 @@ export function truncateWellFormed(value: string, maxUnits: number): string {
 }
 
 export function semanticIndexKey(config: SemanticConfig): string {
-	const suffix = config.queryPrefix ? `:${sha256Short(config.queryPrefix)}` : "";
+	const suffix = config.queryPrefix
+		? `:${createHash("sha256").update(config.queryPrefix).digest("hex").slice(0, 12)}`
+		: "";
 	return `${config.provider}/${config.model}:${config.dimensions}${suffix}`;
 }
 

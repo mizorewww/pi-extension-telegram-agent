@@ -1,11 +1,14 @@
 // Telegram admission and delivery policy. Pi owns sessions, queues, runs, tools and recovery.
 import { readFileSync, mkdirSync } from "node:fs";
+import { findPackageJSON } from "node:module";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as context, type Context } from "@earendil-works/chord/context";
 import { estimateContextTokens, estimateMessageTokens, estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { clampThinkingLevel, contentText } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import {
+	AgentDoc,
+	ResetEntry,
 	CompactionTask,
 	Harness,
 	configure,
@@ -48,7 +51,7 @@ import { TelegramTypingLease } from "../telegram/activity.ts";
 import { type BotApi, groupReactionAllowlist } from "../telegram/api.ts";
 import { summarizeChat } from "./compaction.ts";
 import { describeCrons, removeCron, tickCrons, type CronJob } from "./cron.ts";
-import { buildSystemPrompt, CACHE_SCHEMA_VERSION, REPLY_RECOVERY_PROMPT, sha256Short } from "./prompt.ts";
+import { buildSystemPrompt, REPLY_RECOVERY_PROMPT } from "./prompt.ts";
 import { guardModels } from "./provider-guard.ts";
 import { buildBotRuntimeTools } from "./runtime-tools.ts";
 import { boundedText, serializeMessageEvents, serializeMessageSegments, type MessageRow } from "./serialize.ts";
@@ -82,7 +85,7 @@ export type ManualCompactResult =
 export const TelegramState = defineDoc<{
 	admittedSeq: number;
 	epoch: number;
-	fingerprint: string;
+	release: string;
 	pending: Record<string, string>;
 	taskSeen: number;
 	/** Frozen with the context so a later description backfill cannot change the system prompt. */
@@ -93,9 +96,10 @@ export const TelegramState = defineDoc<{
 	scope: "conversation",
 	history: "latest",
 	fork: "initial",
-	initial: () => ({ admittedSeq: 0, epoch: 1, fingerprint: "", pending: {}, taskSeen: 0, stickerCatalog: null }),
+	initial: () => ({ admittedSeq: 0, epoch: 1, release: "", pending: {}, taskSeen: 0, stickerCatalog: null }),
 	checkpointWhen: () => false,
 });
+const release: string = JSON.parse(readFileSync(findPackageJSON(".", import.meta.url)!, "utf8")).version;
 const MAX_INPUT_CHARS = 32_000;
 const MAX_MESSAGE_CHARS = 4_000;
 const MAX_PENDING = 64;
@@ -125,8 +129,6 @@ export class BotRuntime {
 	private conversation!: Conversation;
 	private tasks: TaskManager | null = null;
 	private persona = "";
-	private prompt = "";
-	private toolFingerprint = "";
 	/** Provider prompt tokens per locally estimated token, measured on the latest main request. */
 	private tokenScale: number | null = null;
 	private requestEstimate = 0;
@@ -282,25 +284,8 @@ export class BotRuntime {
 			context,
 		);
 		this.conversation = await this.harness.root(context);
-		if (!(await this.state())) {
-			await this.conversation.commit(async (tx) => {
-				const state = await tx.doc(TelegramState, this.conversation.id);
-				state.admittedSeq = messageEventHighWater(this.db, this.config.groupChatId);
-			}, context);
-		}
 		this.persona = readFileSync(this.bot.personaPath, "utf8");
-		await this.refreshPrompt(false);
-		const toolDeclarations = JSON.stringify(
-			registry
-				.snapshot()
-				.tools()
-				.map(({ tool }) => [tool.name, tool.description, tool.parameters]),
-		);
-		this.toolFingerprint = sha256Short(toolDeclarations);
-		const fingerprint = this.contextFingerprint(this.bot);
-		const state = (await this.state())!;
-		if (state.fingerprint && state.fingerprint !== fingerprint) await this.reset(false);
-		await this.configureModel(this.bot);
+		await this.configureModel(this.bot, "startup");
 		this.harness.resume();
 		if (this.bot.tools.send) {
 			const tick = () => {
@@ -316,17 +301,6 @@ export class BotRuntime {
 		}
 	}
 
-	/** Catalog descriptions refresh only when the context restarts anyway; otherwise a restart would reset it. */
-	private async refreshPrompt(force: boolean): Promise<void> {
-		const current = stickerCatalogSnapshot(this.db, this.bot.stickerSets);
-		const catalog = await this.conversation.commit(async (tx) => {
-			const state = await tx.doc(TelegramState, this.conversation.id);
-			if (force || state.stickerCatalog?.ids !== current.ids) state.stickerCatalog = current;
-			return state.stickerCatalog!.block;
-		}, context);
-		this.prompt = buildSystemPrompt(this.persona, this.bot.tools, catalog);
-	}
-
 	private state() {
 		return this.harness.snapshot(TelegramState, this.conversation.id, context);
 	}
@@ -339,33 +313,43 @@ export class BotRuntime {
 	private contextWindow() {
 		return Math.min(this.displayContextWindow(), this.bot.compactionThreshold + MIN_COMPACTION_RESERVE);
 	}
-	private contextFingerprint(selection: ModelControlSelection): string {
-		return sha256Short(
-			JSON.stringify([
-				CACHE_SCHEMA_VERSION,
-				"pi-1.7.0",
-				selection.provider,
-				selection.model,
-				selection.reasoningEffort,
-				this.bot.name,
-				this.bot.cacheRetention,
-				this.config.media.mode,
-				this.bot.tools,
-				this.prompt,
-				this.toolFingerprint,
-			]),
-		);
-	}
-	private async configureModel(selection: ModelControlSelection): Promise<void> {
-		await this.conversation.commit(async (tx) => {
-			await configure(tx, this.conversation.id, {
+	/** A release resets the transcript only. Keep Telegram delivery state and child tasks. */
+	private async configureModel(selection: ModelControlSelection, mode: "startup" | "switch" | "new"): Promise<number> {
+		const id = this.conversation.id;
+		const current = stickerCatalogSnapshot(this.db, this.bot.stickerSets);
+		const previous = await this.state();
+		const agent = await this.harness.snapshot(AgentDoc, id, context);
+		const catalog =
+			mode === "startup" && previous?.release === release && previous.stickerCatalog?.ids === current.ids
+				? previous.stickerCatalog
+				: current;
+		const instructions = buildSystemPrompt(this.persona, this.bot.tools, catalog.block);
+		const restart =
+			previous &&
+			(mode !== "startup" ||
+				previous.release !== release ||
+				agent?.instructions !== instructions ||
+				agent.model?.provider !== selection.provider ||
+				agent.model.modelId !== selection.model ||
+				agent.thinkingLevel !== selection.reasoningEffort);
+		const epoch = await this.conversation.commit(async (tx) => {
+			if (restart) await this.conversation.admit(tx, { type: "write", entry: { kind: ResetEntry.kind, head: "self" } });
+			await configure(tx, id, {
 				model: { provider: selection.provider, modelId: selection.model },
 				thinkingLevel: selection.reasoningEffort,
-				instructions: this.prompt,
+				instructions,
 				cwd: "/work",
 			});
-			(await tx.doc(TelegramState, this.conversation.id)).fingerprint = this.contextFingerprint(selection);
+			const state = await tx.doc(TelegramState, id);
+			if (!previous || mode === "new") state.admittedSeq = messageEventHighWater(this.db, this.config.groupChatId);
+			if (restart) state.epoch++;
+			if (mode === "new") state.pending = {};
+			state.release = release;
+			state.stickerCatalog = catalog;
+			return state.epoch;
 		}, context);
+		if (restart) this.tokenScale = null;
+		return epoch;
 	}
 	async admittedThrough(): Promise<number> {
 		return (await this.state())!.admittedSeq;
@@ -763,31 +747,16 @@ export class BotRuntime {
 		return ok ? { ok: true, epoch: (await this.state())!.epoch, tokensBefore } : { ok: false, code: "failed" };
 	}
 
-	private async reset(workspace: boolean): Promise<number> {
-		await this.conversation.abort(context, { background: true });
-		await this.tasks?.clear();
-		this.typing.stop();
-		await this.conversation.reset(undefined, context);
-		this.tokenScale = null; // the next model may tokenize differently
-		const epoch = await this.conversation.commit(async (tx) => {
-			const state = await tx.doc(TelegramState, this.conversation.id);
-			state.epoch++;
-			state.pending = {};
-			state.admittedSeq = messageEventHighWater(this.db, this.config.groupChatId);
-			return state.epoch;
-		}, context);
-		await this.refreshPrompt(true);
-		if (workspace) await this.workBox?.reset();
-		return epoch;
-	}
-
 	async newSessionForControl(): Promise<NewSessionResult> {
 		if (this.stopping) return { ok: false, code: "stopping" };
 		if (this.changing) return { ok: false, code: "busy" };
 		this.changing = true;
 		try {
-			const epoch = await this.reset(true);
-			await this.configureModel(this.bot);
+			await this.conversation.abort(context, { background: true });
+			await this.tasks?.clear();
+			this.typing.stop();
+			const epoch = await this.configureModel(this.bot, "new");
+			await this.workBox?.reset();
 			return { ok: true, epoch };
 		} catch {
 			return { ok: false, code: "failed" };
@@ -817,26 +786,18 @@ export class BotRuntime {
 			model: modelId,
 			reasoningEffort: clampThinkingLevel(model, this.bot.reasoningEffort),
 		};
-		const previous = { provider: this.bot.provider, model: this.bot.model, reasoningEffort: this.bot.reasoningEffort };
 		this.changing = true;
 		let write: ReturnType<typeof persist> | undefined;
-		let configured = false;
 		try {
 			const live = await this.harness.snapshot(LiveDoc, this.conversation.id, context);
-			if (live?.run || live?.compactions?.length) return { ok: false, code: "busy" };
+			if (live?.run || live?.compactions?.length || (await this.tasksBusy())) return { ok: false, code: "busy" };
 			write = persist(selection);
-			const epoch = await this.reset(false);
-			await this.configureModel(selection);
-			configured = true;
+			const epoch = await this.configureModel(selection, "switch");
 			write.finalize();
 			Object.assign(this.bot, selection);
 			return { ok: true, epoch, reasoningEffort: selection.reasoningEffort };
 		} catch {
-			try {
-				write?.rollback();
-			} finally {
-				if (configured) await this.configureModel(previous);
-			}
+			write?.rollback();
 			return { ok: false, code: write ? "failed" : "config_write_failed" };
 		} finally {
 			this.changing = false;

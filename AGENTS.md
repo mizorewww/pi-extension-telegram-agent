@@ -19,7 +19,7 @@
 
 ## 3. 硬约束
 
-- **Cache invariant**：永不改写已存在的 provider prefix；动态内容只以新 suffix 追加。每个请求必须是下一请求的严格前缀：不要做“只挂在最后一条”的动态尾部。每批的 sticker 附注只经原生 `beforeRequest` 投影为紧跟该批的〔系统附注〕消息并永久保留，永不写入持久化 entry.model——compaction 直接读持久化字节。cache-visible 协议（system prompt shape、persona 序列化、tool schema 与顺序、消息 / 摘要序列化 grammar、sticker catalog block）任一变化：bump `CACHE_SCHEMA_VERSION`、更新 `test/cache.test.ts` golden。
+- **Cache invariant**：永不改写已存在的 provider prefix；动态内容只以新 suffix 追加。每个请求必须是下一请求的严格前缀：不要做“只挂在最后一条”的动态尾部。每批的 sticker 附注只经原生 `beforeRequest` 投影为紧跟该批的〔系统附注〕消息并永久保留，永不写入持久化 entry.model——compaction 直接读持久化字节。升级按应用发布版本开新上下文，同版重启由 Pi 恢复。
 - Secret 不进日志、测试 fixture、commit；`.env` 不入库。
 - daemon 生产模块只用 `src/observability/log.ts` 结构化日志；不记正文 / prompt / response / tool args / 完整 URL 与 path；业务正确性不得依赖日志。
 - 不得为通过验证而削弱测试、类型检查或安全控制（如 codemode 边界、容器沙箱）。
@@ -41,7 +41,7 @@
 ## 5. 测试规则
 
 - 不搞 TDD：先想清楚设计再写代码，验证靠类型检查、真实运行和 e2e，而不是堆单测。
-- `test/` 只留极少数守卫：cache golden、零外网、安全边界（沙箱 / codemode / search / 管理员命令）。新增守卫要能说清它守的是哪条一旦破了代价很高的 invariant，文件开头一行写明；不为 bug 机械补回归测试，不断言 prompt 字符串。
+- `test/` 只留极少数守卫：贴纸投影、零外网、安全边界（沙箱 / codemode / search / 管理员命令）。新增守卫要能说清它守的是哪条一旦破了代价很高的 invariant，文件开头一行写明；不为 bug 机械补回归测试，不断言 prompt 字符串。
 - `npm test` 零外网、零付费调用，由 `npm test` 的 Node `--import` preload 机械保证。
 
 ## 6. 验证漏斗
@@ -63,7 +63,7 @@
 
 ## 8. 已知坑
 
-- `npm test` 强制 UTC：涉时间序列化的测试必须 pin TZ（参考 `test/cache.test.ts`，生产为 Asia/Singapore）。
+- `npm test` 强制 UTC：涉时间序列化的测试必须 pin TZ（生产为 Asia/Singapore）。
 - 本机 `telegram.config.ts`/`.env` 可能与生产共用 bot token：不要在开发机启动 daemon 或跑 e2e，两个 poller 会抢同一 token（409）并造成线上停摆。需要真实验证时在服务器上做。
 - `.env` 是 `key: value` 冒号格式，由 `src/config.ts` 自解析，不是 dotenv 的 `KEY=value`。
 - Pi 各包（含 durable、env、chord、ai、coding-agent、schema、codemode）精确锁定 registry `1.7.0`；升级必须同一原子提交一起更新 manifest、lock 并做兼容性验证。

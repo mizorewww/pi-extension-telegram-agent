@@ -1,6 +1,4 @@
-// Provider-visible tool schemas and order are cache protocol; bump CACHE_SCHEMA_VERSION on changes.
 import { arr, bool, int, nullable, num, obj, oneOf, opt, type Static, str, union } from "@earendil-works/pi-schema";
-import { sha256Short } from "./prompt.ts";
 
 export const SEND_SUCCESS_ACK = "ok";
 export const SEND_NO_RETRY_ACK = "no_retry";
@@ -278,25 +276,6 @@ export function taskToolDefinition(workflows: readonly string[]) {
 export type SendParams = Static<ReturnType<typeof sendToolWithFiles>["parameters"]>;
 export type SendFile = NonNullable<SendParams["files"]>[number];
 export type MessagesParams = Static<ReturnType<typeof messagesToolWithSemantic>["parameters"]>;
-export type SearchParams = Static<(typeof TOOL_DEFS)[1]["parameters"]>;
-export interface ProviderToolProtocol {
-	name: string;
-	description: string;
-	parameters: unknown;
-	structuredOutputSchema?: unknown;
-}
-export function toolProtocolHash(definitions: readonly ProviderToolProtocol[]): string {
-	return sha256Short(
-		JSON.stringify(
-			definitions.map(({ name, description, parameters, structuredOutputSchema }) => ({
-				name,
-				description,
-				parameters,
-				structuredOutputSchema,
-			})),
-		),
-	);
-}
 export function successfulSendResult(sent: number[]) {
 	return {
 		output: [{ type: "text" as const, text: SEND_SUCCESS_ACK }],

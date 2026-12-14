@@ -1,7 +1,3 @@
-// Cache-visible protocol: changes start a new context epoch.
-import { createHash } from "node:crypto";
-
-export const CACHE_SCHEMA_VERSION = 59; // Add in_rows to semantic tg_messages output schema.
 export const SYSTEM_NOTE_LABEL = "〔系统附注〕";
 
 interface EnabledTools {
@@ -74,7 +70,3 @@ export function buildSystemPrompt(personaText: string, tools: EnabledTools, stic
 /** One bounded repair of an otherwise healthy but unpublished direct-address turn. */
 export const REPLY_RECOVERY_PROMPT =
 	"以下当前可见消息是在直接与你对话，但本轮尚未调用 send 公开回应。请按人设回应，并通过一次最终 send 发送；普通 Assistant 文本不会发送到群里。待回应消息：";
-
-export function sha256Short(text: string): string {
-	return createHash("sha256").update(text).digest("hex").slice(0, 12);
-}

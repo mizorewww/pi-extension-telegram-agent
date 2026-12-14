@@ -1,6 +1,3 @@
-// Serialize immutable Telegram events into the fixed LLM grammar (schema v8).
-// Grammar stability is a cache invariant: never change existing output shape.
-//
 // Media renders as a text placeholder (`[图片]` / `[sticker 😄]` / `[video]` ...); set names never
 // appear (serializer v4). Written bytes never change retroactively: a later vision description
 // arrives as a media_update delta.
@@ -8,8 +5,6 @@
 import type { DatabaseSync as Database } from "node:sqlite";
 import type { MediaUpdatePayload, MessageEvent, NotePayload } from "../db/message-events.ts";
 import type { ReplySnapshot } from "../telegram/normalize.ts";
-
-export const TELEGRAM_SERIALIZER_VERSION = 8;
 
 export const TRUNCATED = "\n[truncated]";
 export function boundedText(text: string, limit: number): string {
