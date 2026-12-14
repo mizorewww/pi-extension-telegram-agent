@@ -747,7 +747,7 @@ export class BotRuntime {
 		if (this.changing) return { ok: false, code: "busy" };
 		this.changing = true;
 		try {
-			await this.conversation.abort(context, { background: true });
+			await this.conversation.abort(context);
 			await this.tasks?.clear();
 			this.typing.stop();
 			const epoch = await this.configureModel(this.bot, "new");
@@ -863,7 +863,7 @@ export class BotRuntime {
 		if (reason !== "tool") this.changing = true;
 		try {
 			if (reason !== "tool") {
-				await this.conversation.abort(context, { background: true });
+				await this.conversation.abort(context);
 				await this.tasks?.clear();
 			}
 			await this.workBox.reset();

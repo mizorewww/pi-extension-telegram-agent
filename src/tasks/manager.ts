@@ -14,6 +14,7 @@ import {
 	defineTool,
 	type Harness,
 	type TaskId,
+	type Tx,
 	type ToolExecutionApi,
 	ToolTask,
 	type ToolTaskResult,
@@ -193,36 +194,61 @@ const Reporter = defineTask<
 	abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
 });
 
-const Deadline = defineTask<{ id: string; at: number }, { phase: "sleep" } | { phase: "expire" }, null>({
-	name: "telegram.task-deadline",
-	version: 1,
-	initial: () => ({ phase: "sleep" }),
-	phases: {
-		sleep: (task, runtime, context) => runtime.sleepUntil(task.input.at, { phase: "expire" }, context),
-		expire: async (task, runtime, context) => {
-			const row = (await runtime.snapshot(Tasks, runtime.conversationId, context))?.items[task.input.id];
-			if (row && !terminal(row.phase)) {
+const background = { ownership: { kind: "conversation" }, background: true } as const;
+
+// Persist the cleanup request in the same transaction as its terminal report. Replaying
+// the three aborts is safe even when the previous process stopped between them.
+function lifecycle(harness: () => Harness) {
+	type Target = Pick<TaskInfo, "child" | "reporter" | "deadline">;
+	async function stop(target: Target, context: Context) {
+		const h = harness();
+		await h.abortTask(target.reporter, context);
+		if (target.deadline) await h.abortTask(target.deadline, context);
+		await (await h.conversation(target.child, context))?.abort(context, { background: true });
+	}
+	const cleanup = defineTask<Target, { phase: "stop" }, null>({
+		name: "telegram.task-cleanup",
+		version: 1,
+		initial: () => ({ phase: "stop" }),
+		phases: {
+			stop: async (task, runtime, context) => {
+				await stop(task.input, context);
+				await runtime.commit(() => finished, context);
+			},
+		},
+		abort: async (task, runtime, context) => {
+			await stop(task.input, context);
+			await runtime.commit(() => aborted, context);
+		},
+	});
+	const schedule = (tx: Tx, { child, reporter, deadline }: Target) =>
+		tx.createTask(cleanup, { child, reporter, ...(deadline ? { deadline } : {}) }, background);
+	const Deadline = defineTask<{ id: string; at: number }, { phase: "sleep" } | { phase: "expire" }, null>({
+		name: "telegram.task-deadline",
+		version: 1,
+		initial: () => ({ phase: "sleep" }),
+		phases: {
+			sleep: (task, runtime, context) => runtime.sleepUntil(task.input.at, { phase: "expire" }, context),
+			expire: async (task, runtime, context) => {
 				const main = (await runtime.conversation(runtime.conversationId, context))!;
-				let expired = false;
 				await runtime.commit(async (tx) => {
-					const current = (await tx.doc(Tasks, runtime.conversationId)).items[task.input.id];
-					if (current && !terminal(current.phase)) {
+					const row = (await tx.doc(Tasks, runtime.conversationId)).items[task.input.id];
+					if (row && !terminal(row.phase)) {
 						await main.admit(
 							tx,
-							reportInput(task.input.id, current, "failed", "Task deadline exceeded", `task-deadline:${task.input.id}`),
+							reportInput(task.input.id, row, "failed", "Task deadline exceeded", `task-deadline:${task.input.id}`),
 						);
-						current.phase = "failed";
-						expired = true;
+						row.phase = "failed";
+						await schedule(tx, { child: row.child, reporter: row.reporter });
 					}
-					return undefined;
+					return finished;
 				}, context);
-				if (expired) await (await runtime.conversation(row.child, context))?.abort(context);
-			}
-			await runtime.commit(() => finished, context);
+			},
 		},
-	},
-	abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
-});
+		abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
+	});
+	return { Deadline, cleanup, schedule };
+}
 
 const reportTool = defineTool({
 	name: "report",
@@ -253,9 +279,10 @@ const reportTool = defineTool({
 });
 
 export class TaskManager {
+	private readonly lifecycle = lifecycle(() => this.harness());
 	readonly extension = defineExtension({
 		name: "telegram-tasks",
-		tasks: [Anchor, Reporter, Deadline],
+		tasks: [Anchor, Reporter, this.lifecycle.Deadline, this.lifecycle.cleanup],
 		tools: [reportTool],
 	});
 	constructor(
@@ -287,17 +314,20 @@ export class TaskManager {
 		);
 		return lines.join("\n") || "no tasks yet";
 	}
-	async clear(): Promise<void> {
-		const existing = Object.values(await this.rows());
-		await this.conversation().commit(async (tx) => {
-			(await tx.doc(Tasks, this.conversation().id)).items = {};
+	private async join(task: TaskId) {
+		const result = await this.harness().waitForTask(task, BACKGROUND_CONTEXT);
+		if (result.state.outcome.status !== "completed") throw new Error("task cleanup failed");
+	}
+	async clear() {
+		const pending = await this.conversation().commit(async (tx) => {
+			const state = await tx.doc(Tasks, this.conversation().id);
+			const ids: TaskId[] = [];
+			for (const row of Object.values(state.items))
+				if (!terminal(row.phase)) ids.push(await this.lifecycle.schedule(tx, row));
+			state.items = {};
+			return ids;
 		}, BACKGROUND_CONTEXT);
-		for (const row of existing) {
-			if (terminal(row.phase)) continue;
-			await this.harness().abortTask(row.reporter, BACKGROUND_CONTEXT);
-			if (row.deadline) await this.harness().abortTask(row.deadline, BACKGROUND_CONTEXT);
-			await (await this.harness().conversation(row.child, BACKGROUND_CONTEXT))?.abort(BACKGROUND_CONTEXT);
-		}
+		await Promise.all(pending.map((id) => this.join(id)));
 	}
 
 	async start(
@@ -328,7 +358,7 @@ export class TaskManager {
 				(kind === "job" ? 4 : this.config!.maxRunning)
 			)
 				throw new Error("background concurrency limit reached");
-			const background = { ownership: { kind: "conversation" }, background: true } as const;
+
 			const anchor = await tx.createTask(Anchor, null, background);
 			const id = `${kind === "job" ? "j" : "t"}${anchor}`;
 			const child = await tx.createConversation({ ownership: { kind: "task", taskId: anchor } });
@@ -349,7 +379,7 @@ export class TaskManager {
 			meta.parent = api.conversationId;
 			meta.id = id;
 			const deadlineAt = api.now() + (kind === "job" ? 3_600_000 : this.config!.timeoutMs);
-			const deadline = await tx.createTask(Deadline, { id, at: deadlineAt }, background);
+			const deadline = await tx.createTask(this.lifecycle.Deadline, { id, at: deadlineAt }, background);
 			state.items[id] = {
 				child: child.id,
 				origin,
@@ -381,8 +411,7 @@ export class TaskManager {
 		}, context);
 	}
 	async cancel(id: string): Promise<boolean> {
-		let target: { child: ConversationId; reporter: TaskId; deadline?: TaskId } | null = null;
-		await this.conversation().commit(async (tx) => {
+		const target = await this.conversation().commit(async (tx) => {
 			const current = (await tx.doc(Tasks, this.conversation().id)).items[id];
 			if (!current || terminal(current.phase)) return;
 			await this.conversation().admit(
@@ -390,13 +419,10 @@ export class TaskManager {
 				reportInput(id, current, "cancelled", "Cancelled by request", `task-cancel:${id}`),
 			);
 			current.phase = "cancelled";
-			target = { child: current.child, reporter: current.reporter, deadline: current.deadline };
+			return this.lifecycle.schedule(tx, current);
 		}, BACKGROUND_CONTEXT);
 		if (!target) return false;
-		const { child, reporter, deadline } = target as { child: ConversationId; reporter: TaskId; deadline?: TaskId };
-		await this.harness().abortTask(reporter, BACKGROUND_CONTEXT);
-		if (deadline) await this.harness().abortTask(deadline, BACKGROUND_CONTEXT);
-		await (await this.harness().conversation(child, BACKGROUND_CONTEXT))?.abort(BACKGROUND_CONTEXT);
+		await this.join(target);
 		return true;
 	}
 }
