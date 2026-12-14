@@ -10,6 +10,14 @@ import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite
 import type { AppConfig, BotConfig } from "../config.ts";
 import { type Database, groupMessage, recentGroupMessages } from "../db/db.ts";
 import { loadStickers, projectStickerNotes } from "../media/sticker-catalog.ts";
+import {
+	isStaticImageMedia,
+	isVideoMedia,
+	isVisionMedia,
+	parseMedia,
+	readVisionText,
+	VisionService,
+} from "../media/vision.ts";
 import { errorCategory, log } from "../observability/log.ts";
 import { WorkBox } from "../sandbox/box.ts";
 import { BOX_RESET_CHECK_MS, runWeeklyBoxReset } from "../sandbox/schedule.ts";
@@ -17,7 +25,7 @@ import type { TaskManager } from "../tasks/manager.ts";
 import type { BotApi } from "../telegram/api.ts";
 import { SemanticIndex } from "../tools/semantic.ts";
 import { describeCrons, removeCron, tickCrons } from "./cron.ts";
-import type { Decider } from "./decider.ts";
+import type { Decider, DeciderMedia } from "./decider.ts";
 import { chatModelIssue, createInstalledPiModelRuntime, preflightBotModels, refreshCatalog } from "./model-runtime.ts";
 import { buildSystemPrompt, REPLY_RECOVERY_PROMPT, SYSTEM_NOTE_LABEL } from "./prompt.ts";
 import { guardModels } from "./provider-guard.ts";
@@ -35,16 +43,17 @@ export const TelegramState = pi.defineDoc<{ epoch: number; release: string; stic
 	checkpointWhen: () => false,
 });
 
-type Media = { kind?: string; mime?: string; file_unique_id?: string; file_id?: string; file_size?: number };
 type ModelSel = Pick<BotConfig, "provider" | "model" | "reasoningEffort">;
 
 const release: string = JSON.parse(readFileSync(findPackageJSON(".", import.meta.url)!, "utf8")).version;
 const RESERVE = 16_384;
-const MIME: Record<string, string> = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", webp: "image/webp" };
+const DECIDER_MAX_MEDIA = 4;
+const DECIDER_MEDIA_WAIT_MS = 3_000;
+const FOREGROUND_VISION_WAIT_MS = 2_500;
+const FOREGROUND_IMAGE_WAIT_MS = 5_000;
+const MAX_NOTED_MEDIA = 256;
 const AMBIG = /no_retry|interrupted|restart_limit|aborted|blocked/;
 const fail = <C extends string>(code: C) => ({ ok: false as const, code });
-const isImg = (m: Media) => m.kind === "photo" || (m.kind === "sticker" && !/tgsticker|webm/.test(m.mime ?? ""));
-const parseMedia = (row: MessageRow): Media | null => (row.media ? (JSON.parse(row.media) as Media) : null);
 
 export class BotRuntime {
 	private harness!: pi.Harness;
@@ -60,6 +69,8 @@ export class BotRuntime {
 	private boxResetId?: ReturnType<typeof setInterval>;
 	private boxResetRun?: Promise<void>;
 	private typingId?: ReturnType<typeof setInterval>;
+	private readonly vision: VisionService;
+	private readonly notedMedia = new Set<number>();
 	readonly workBox: WorkBox | null;
 	private readonly semantic: SemanticIndex | null;
 	constructor(
@@ -73,6 +84,13 @@ export class BotRuntime {
 		this.semantic = config.semantic
 			? new SemanticIndex(db, config.groupChatId, config.semantic, () => this.models)
 			: null;
+		this.vision = new VisionService(
+			this.db,
+			this.deps.api,
+			() => this.models,
+			() => this.bot,
+			this.config.media,
+		);
 	}
 	get catalog() {
 		return this.models;
@@ -80,6 +98,7 @@ export class BotRuntime {
 	async init(): Promise<void> {
 		if (this.win(true) <= RESERVE) throw new Error("main model context window must exceed 16384 tokens");
 		await this.workBox?.ensure();
+		this.vision.warnIfNoVideoTranscoder();
 		const b = this.bot;
 		this.stickers = await loadStickers(this.db, this.deps.api, b.stickerSets);
 		const registry = pi.createRegistry();
@@ -228,6 +247,7 @@ export class BotRuntime {
 			agent.model?.modelId === sel.model &&
 			agent.thinkingLevel === sel.reasoningEffort;
 		const restart = prev != null && !same;
+		if (restart) this.notedMedia.clear();
 		return this.conversation.commit(async (tx) => {
 			if (restart)
 				await this.conversation.admit(tx, { type: "write", entry: { kind: pi.ResetEntry.kind, head: "self" } });
@@ -246,63 +266,107 @@ export class BotRuntime {
 			| { vision: string | null; short_id: string | null }
 			| undefined;
 	}
+	private rememberNoted(messageId: number): void {
+		this.notedMedia.delete(messageId);
+		this.notedMedia.add(messageId);
+		while (this.notedMedia.size > MAX_NOTED_MEDIA) {
+			const oldest = this.notedMedia.values().next().value;
+			if (oldest === undefined) break;
+			this.notedMedia.delete(oldest);
+		}
+	}
+	private markNoted(messageId: number, note: string): string {
+		this.rememberNoted(messageId);
+		return note;
+	}
 	private cachedNote(row: MessageRow): string | null {
-		const m = parseMedia(row);
-		const v = m?.kind ? this.mediaMeta(m.file_unique_id)?.vision : null;
-		const t = v ? (JSON.parse(v) as { text?: string | null }).text?.trim() : "";
+		const m = parseMedia(row.media);
+		const t = m?.kind ? readVisionText(this.mediaMeta(m.file_unique_id)?.vision) : "";
 		return t
 			? truncateWellFormed(`[media_update #${row.message_id}] [${m!.kind === "photo" ? "图片" : m!.kind}: ${t}]`, 4_000)
 			: null;
 	}
-	private async fetchImage(m: Media): Promise<ImageContent | null> {
-		const fid =
-			m.file_id ??
-			(m.file_unique_id
-				? (
-						this.db
-							.prepare("SELECT file_id FROM media_file_ids WHERE file_unique_id = ? ORDER BY rowid DESC LIMIT 1")
-							.get(m.file_unique_id) as { file_id: string } | undefined
-					)?.file_id
-				: undefined);
-		if (!fid || (m.file_size ?? 0) > 20 * 1024 * 1024) return null;
-		const sig = AbortSignal.timeout(5_000);
-		const file = await this.deps.api.getFile(fid, sig).catch(() => null);
-		const ext = file?.file_path?.split(".").pop()?.toLowerCase() ?? "";
-		const mimeType = MIME[ext] ?? (m.mime?.startsWith("image/") ? m.mime : m.kind === "photo" ? "image/jpeg" : null);
-		if (!file?.file_path || !mimeType) return null;
-		const bytes = await this.deps.api.downloadFile(file.file_path, sig).catch(() => null);
-		return bytes?.byteLength ? { type: "image", data: Buffer.from(bytes).toString("base64"), mimeType } : null;
+	private async deciderMedia(prev: readonly MessageRow[], row: MessageRow): Promise<DeciderMedia[]> {
+		const wanted = [...prev.filter((x) => row.date - x.date <= 600), row]
+			.flatMap((item) => {
+				if (this.cachedNote(item)) return [];
+				const m = parseMedia(item.media);
+				return m && isVisionMedia(m.kind, m.mime) && (m.file_unique_id || m.file_id)
+					? [{ messageId: item.message_id, kind: m.kind ?? "media", ref: m }]
+					: [];
+			})
+			.slice(-DECIDER_MAX_MEDIA);
+		if (!wanted.length) return [];
+		const deadline = Date.now() + DECIDER_MEDIA_WAIT_MS;
+		const settled = await Promise.all(
+			wanted.map((item) => this.vision.prepareImages(item.ref, Math.max(0, deadline - Date.now())).catch(() => null)),
+		);
+		return wanted.flatMap((item, index) => {
+			const prep = settled[index];
+			return prep?.ok ? [{ messageId: item.messageId, kind: item.kind, images: prep.images }] : [];
+		});
 	}
 	private async mediaForTurn(row: MessageRow, speak: boolean, kind: "inserted" | "edited") {
 		const [notes, images] = [[] as string[], [] as ImageContent[]];
 		if (!speak) {
-			const n = kind === "inserted" ? this.cachedNote(row) : null;
-			return { notes: n ? [n] : notes, images };
+			if (kind === "inserted") {
+				const n = this.cachedNote(row);
+				if (n) return { notes: [this.markNoted(row.message_id, n)], images };
+				const m = parseMedia(row.media);
+				if (this.config.media.mode === "hybrid" && m && isVisionMedia(m.kind, m.mime)) this.vision.enqueue(m);
+			}
+			return { notes, images };
 		}
 		const rid = row.reply_to_message_id;
 		const reply = rid != null && rid !== row.message_id ? groupMessage(this.db, this.config.groupChatId, rid) : null;
 		const seen = new Set<string>();
+		let videoWaits = 0;
 		for (const item of reply ? [reply, row] : [row]) {
 			const n = this.cachedNote(item);
-			if (n) notes.push(n);
-			else if (this.config.media.mode === "hybrid" && images.length < this.config.media.maxPerTurn) {
-				const m = parseMedia(item);
-				const key = m?.file_unique_id ?? m?.file_id ?? "";
-				if (m && isImg(m) && key && !seen.has(key)) {
-					seen.add(key);
-					const img = await this.fetchImage(m);
-					if (img) images.push(img);
+			if (n) {
+				notes.push(this.markNoted(item.message_id, n));
+				continue;
+			}
+			if (this.config.media.mode !== "hybrid") continue;
+			const m = parseMedia(item.media);
+			const key = m?.file_unique_id ?? m?.file_id ?? "";
+			if (!m || !isVisionMedia(m.kind, m.mime) || !key || seen.has(key)) continue;
+			seen.add(key);
+			if (isStaticImageMedia(m.kind, m.mime)) {
+				if (images.length < this.config.media.maxPerTurn) {
+					const prep = await this.vision.prepareImages(m, FOREGROUND_IMAGE_WAIT_MS);
+					if (prep?.ok && prep.images[0]) {
+						images.push(prep.images[0].image);
+						this.rememberNoted(item.message_id);
+					}
+				}
+				this.vision.enqueue(m);
+			} else if (isVideoMedia(m.kind, m.mime)) {
+				if (this.config.media.maxPerTurn > 0 && videoWaits < this.config.media.maxPerTurn) {
+					videoWaits++;
+					await this.vision.ensureVision(m, FOREGROUND_VISION_WAIT_MS);
+					const ready = this.cachedNote(item);
+					if (ready) notes.push(this.markNoted(item.message_id, ready));
+					else if (images.length < this.config.media.maxPerTurn) {
+						const cached = this.vision.peekPrepared(m);
+						if (cached) {
+							for (const img of cached.images.slice(0, this.config.media.maxPerTurn - images.length))
+								images.push(img.image);
+							this.rememberNoted(item.message_id);
+						}
+					}
+				} else {
+					this.vision.enqueue(m);
 				}
 			}
 		}
-		for (const x of recentGroupMessages(this.db, this.config.groupChatId, 6, row.message_id - 1).reverse()) {
-			if (x.message_id === reply?.message_id || row.date - x.date > 600) continue;
+		const recentNotes: string[] = [];
+		for (const x of recentGroupMessages(this.db, this.config.groupChatId, 6, row.message_id - 1)) {
+			if (x.message_id === reply?.message_id || row.date - x.date > 600 || this.notedMedia.has(x.message_id)) continue;
 			const n = this.cachedNote(x);
-			if (n) {
-				notes.unshift(n);
-				break;
-			}
+			if (n) recentNotes.push(this.markNoted(x.message_id, n));
 		}
+		if (recentNotes.length) notes.unshift(...recentNotes);
 		return { notes, images };
 	}
 	async admitTelegram(input: IncomingMessage): Promise<TriggerResult> {
@@ -322,11 +386,14 @@ export class BotRuntime {
 				if (st === "stopping") return "skipped_stopping";
 				if (st === "idle") {
 					const prev = recentGroupMessages(this.db, this.config.groupChatId, 6, row.message_id - 1);
-					const prob = await this.deps.decider.decide({
-						earlier: renderMessages(this.db, prev).slice(-6_000),
-						recent: renderMessages(this.db, [row]).slice(-6_000),
-						media: [],
-					});
+					const earlierNotes = prev.map((x) => this.cachedNote(x)).filter((n): n is string => Boolean(n));
+					const earlier = [renderMessages(this.db, prev), ...earlierNotes].filter(Boolean).join("\n").slice(-6_000);
+					const recent = [renderMessages(this.db, [row]), this.cachedNote(row)]
+						.filter(Boolean)
+						.join("\n")
+						.slice(-6_000);
+					const media = this.deps.decider.seesImages ? await this.deciderMedia(prev, row) : [];
+					const prob = await this.deps.decider.decide({ earlier, recent, media });
 					speak = prob == null ? !row.is_bot : prob >= this.bot.decider!.threshold;
 				}
 			}
@@ -340,7 +407,7 @@ export class BotRuntime {
 				: truncateWellFormed(renderMessages(this.db, [row]), 4_000);
 		const text = [line, ...notes].join("\n");
 		const content = images.length > 0 ? [{ type: "text" as const, text }, ...images] : text;
-		const m = parseMedia(row);
+		const m = parseMedia(row.media);
 		const sid = m?.kind === "sticker" ? this.mediaMeta(m.file_unique_id)?.short_id : null;
 		const stickerNote = sid ? `${SYSTEM_NOTE_LABEL} #${row.message_id} sticker id=${sid}` : undefined;
 		const data: Record<string, string | number | boolean> = stickerNote
@@ -523,15 +590,11 @@ export class BotRuntime {
 		this.setTyping(false);
 		clearInterval(this.cronId);
 		clearInterval(this.boxResetId);
-		await Promise.allSettled([this.cronRun, this.boxResetRun]);
 		try {
+			await Promise.allSettled([this.cronRun, this.boxResetRun, this.vision.stop(), this.semantic?.stop()]);
 			await this.harness?.close(bg);
 		} finally {
-			try {
-				await this.semantic?.stop();
-			} finally {
-				await this.workBox?.interrupt();
-			}
+			await this.workBox?.interrupt();
 		}
 	}
 }

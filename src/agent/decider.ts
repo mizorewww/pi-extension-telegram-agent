@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
-import type { ClassifierBoolQuestion } from "@earendil-works/pi-ai";
+import type { ClassifierBoolQuestion, ImageContent } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
+import type { PreparedMediaImage } from "../media/vision.ts";
 import { log } from "../observability/log.ts";
 import { PiModelConfigurationError } from "./model-runtime.ts";
 
@@ -14,8 +15,11 @@ const CRITERIA = {
 	false:
 		"对特定人/别的 bot 说；问题已被答；仅 bot 互接；纯表情/附和/链接/无意义；{name} 刚说话无人接；低俗敏感或冷场。",
 };
+const MEDIA_NOTE = "state.media 按顺序列出附加图片所属的消息 #id 与媒体类型；判断时结合画面内容。";
+const MEDIA_LABEL: Record<string, string> = { photo: "图片", sticker: "sticker" };
 
-export type DeciderSlice = { earlier: string; recent: string; media?: readonly unknown[] };
+export type DeciderMedia = { messageId: number; kind: string; images: readonly PreparedMediaImage[] };
+export type DeciderSlice = { earlier: string; recent: string; media?: readonly DeciderMedia[] };
 export type Decider = { readonly seesImages: boolean; decide(slice: DeciderSlice): Promise<number | null> };
 
 export function createDecider(
@@ -27,27 +31,49 @@ export function createDecider(
 	if (!model) throw new PiModelConfigurationError("unknown_model", config.provider, config.model, "decider");
 	if (!runtime.hasConfiguredAuth(config.provider))
 		throw new PiModelConfigurationError("unauthenticated_provider", config.provider, config.model, "decider");
+	const seesImages = model.input.includes("image");
 	const fill = (s: string) => s.replaceAll("{name}", name);
 	const examples = config.examplesPath ? readFileSync(config.examplesPath, "utf8").trim() : "";
 	const reply: ClassifierBoolQuestion = {
 		type: "bool",
-		instructions: fill(examples ? `${INSTRUCTIONS}\n\n下面是判断示例：\n\n${examples}` : INSTRUCTIONS),
+		instructions: fill(
+			[INSTRUCTIONS, seesImages ? MEDIA_NOTE : "", examples ? `下面是判断示例：\n\n${examples}` : ""]
+				.filter(Boolean)
+				.join("\n\n"),
+		),
 		criteria: { true: fill(CRITERIA.true), false: fill(CRITERIA.false) },
 	};
 	return {
-		seesImages: false,
-		decide: async ({ earlier, recent }) => {
+		seesImages,
+		decide: async ({ earlier, recent, media = [] }) => {
+			const images: ImageContent[] = [];
+			const mediaLabels: string[] = [];
+			if (seesImages) {
+				for (const item of media) {
+					const label = MEDIA_LABEL[item.kind] ?? `${item.kind} 截帧`;
+					for (const [index, img] of item.images.entries()) {
+						images.push(img.image);
+						mediaLabels.push(
+							item.images.length > 1 ? `#${item.messageId} 的${label} (${index + 1})` : `#${item.messageId} 的${label}`,
+						);
+					}
+				}
+			}
 			const signal = AbortSignal.timeout(TIMEOUT_MS);
 			try {
 				const res = await runtime.classify(
 					model,
-					{ state: { earlier, recent }, questions: { reply } },
+					{
+						state: { earlier, recent, ...(mediaLabels.length > 0 ? { media: mediaLabels } : {}) },
+						...(images.length > 0 ? { images } : {}),
+						questions: { reply },
+					},
 					{ signal, timeoutMs: TIMEOUT_MS },
 				);
 				if (res.stopReason === "stop" && res.answers.reply?.type === "bool") return res.answers.reply.probability;
-				log.warn("decider", "failed", { outcome: signal.aborted ? "timeout" : res.stopReason });
+				log.warn("decider", "failed", { category: signal.aborted ? "timeout" : "error" });
 			} catch {
-				log.warn("decider", "failed", { outcome: signal.aborted ? "timeout" : "network" });
+				log.warn("decider", "failed", { category: signal.aborted ? "timeout" : "network" });
 			}
 			return null;
 		},
