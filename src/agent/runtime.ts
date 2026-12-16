@@ -17,6 +17,7 @@ import { BOX_RESET_CHECK_MS, runWeeklyBoxReset } from "../sandbox/schedule.ts";
 import type { TaskManager } from "../tasks/manager.ts";
 import type { BotApi } from "../telegram/api.ts";
 import { SemanticIndex } from "../tools/semantic.ts";
+import { AmbientGate, type SamplingState } from "./ambient.ts";
 import { describeCrons, removeCron, tickCrons } from "./cron.ts";
 import { DEFAULT_DECIDER_THRESHOLD, type Decider, type DeciderMedia } from "./decider.ts";
 import { chatModelIssue, createInstalledPiModelRuntime, preflightBotModels, refreshCatalog } from "./model-runtime.ts";
@@ -37,11 +38,9 @@ export const TelegramState = pi.defineDoc<{ epoch: number; release: string; stic
 });
 
 type ModelSel = Pick<BotConfig, "provider" | "model" | "reasoningEffort">;
-type AmbientPending = { updateId: number; row: MessageRow };
 
 const release: string = JSON.parse(readFileSync(findPackageJSON(".", import.meta.url)!, "utf8")).version;
 const RESERVE = 16_384;
-const AMBIENT_RETRY_MS = 100;
 const DECIDER_MAX_MEDIA = 4;
 const DECIDER_MEDIA_WAIT_MS = 3_000;
 const FOREGROUND_IMAGE_WAIT_MS = 5_000;
@@ -58,9 +57,7 @@ export class BotRuntime {
 	private stopping = false;
 	private changing = false;
 	private doneAt = 0;
-	private ambientPending: AmbientPending | null = null;
-	private ambientTimer?: ReturnType<typeof setTimeout>;
-	private ambientRun?: Promise<void>;
+	private readonly ambient: AmbientGate;
 	private cronId?: ReturnType<typeof setInterval>;
 	private cronRun?: Promise<void>;
 	private boxResetId?: ReturnType<typeof setInterval>;
@@ -81,6 +78,17 @@ export class BotRuntime {
 		this.semantic = config.semantic
 			? new SemanticIndex(db, config.groupChatId, config.semantic, () => this.models)
 			: null;
+		this.ambient = new AmbientGate({
+			blocked: () => this.stopping || this.changing,
+			state: () => this.samplingState(),
+			cooldownLeft: () => this.bot.cooldownMs - (Date.now() - this.doneAt),
+			decide: (row) => this.decideAmbient(row),
+			unanswered: () => this.hasUnansweredUser(),
+			reread: (row) => groupMessage(this.db, this.config.groupChatId, row.message_id) ?? row,
+			resume: async (c) => {
+				await this.conversation.submit({ type: "continue", requestId: `ambient:${c.updateId}` }, bg);
+			},
+		});
 		this.vision = new VisionService(
 			this.db,
 			this.deps.api,
@@ -112,7 +120,7 @@ export class BotRuntime {
 		const done = () => {
 			this.setTyping(false);
 			this.doneAt = Date.now();
-			this.scheduleAmbient();
+			this.ambient.kick();
 		};
 		const isRoot = (api: { conversationId: pi.ConversationId }) => api.conversationId === this.conversation?.id;
 		const genHook = pi.hook(pi.GenerationTask, {
@@ -210,7 +218,7 @@ export class BotRuntime {
 		const s = await this.harness.snapshot(TelegramState, this.conversation.id, ctx);
 		return { epoch: s?.epoch ?? 1, release: s?.release ?? "" };
 	}
-	async samplingState(): Promise<"idle" | "busy" | "cooldown" | "stopping" | "compacting"> {
+	async samplingState(): Promise<SamplingState> {
 		if (this.stopping) return "stopping";
 		const live = await this.live();
 		if (this.changing || live?.run) return "busy";
@@ -230,7 +238,7 @@ export class BotRuntime {
 		return { state, epoch: st.epoch, provider: this.bot.provider, model: this.bot.model, usage };
 	}
 	private async configureModel(sel: ModelSel, mode: "startup" | "switch" | "new"): Promise<number> {
-		if (mode !== "startup") this.clearAmbient();
+		if (mode !== "startup") this.ambient.clear();
 		const id = this.conversation.id;
 		const [prev, agent] = await Promise.all([
 			this.harness.snapshot(TelegramState, id, bg),
@@ -351,11 +359,6 @@ export class BotRuntime {
 		if (recentNotes.length) notes.unshift(...recentNotes);
 		return { notes, images };
 	}
-	private clearAmbient(): void {
-		this.ambientPending = null;
-		clearTimeout(this.ambientTimer);
-		this.ambientTimer = undefined;
-	}
 	private async decideAmbient(row: MessageRow): Promise<boolean> {
 		const decider = this.deps.decider;
 		if (!decider) return !row.is_bot;
@@ -377,69 +380,6 @@ export class BotRuntime {
 			view.messages.findLast((m) => m.role !== "system")?.role === "user"
 		);
 	}
-	private scheduleAmbient(minDelay = 0): void {
-		if (this.stopping || this.changing || this.ambientRun || !this.ambientPending || !this.deps.decider) return;
-		clearTimeout(this.ambientTimer);
-		const delay = Math.max(minDelay, this.bot.cooldownMs - (Date.now() - this.doneAt));
-		this.ambientTimer = setTimeout(() => {
-			this.ambientTimer = undefined;
-			this.runAmbient();
-		}, delay).unref();
-	}
-	private runAmbient(): void {
-		if (this.stopping || this.changing || this.ambientRun || !this.ambientPending) return;
-		const pending = this.ambientPending;
-		let retry: number | undefined;
-		this.ambientRun = this.flushAmbient()
-			.then((d) => {
-				retry = d ?? undefined;
-			})
-			.catch((err: unknown) => {
-				if (this.ambientPending === pending) this.clearAmbient();
-				if (!this.stopping && !(err instanceof pi.ConversationBusy)) log.warn("ambient", "failed");
-			})
-			.finally(() => {
-				this.ambientRun = undefined;
-				if (this.ambientPending) this.scheduleAmbient(retry);
-			});
-	}
-	private async flushAmbient(): Promise<number | null> {
-		const pending = this.ambientPending;
-		if (!pending || this.stopping || this.changing || !this.deps.decider) return null;
-		const st = await this.samplingState();
-		if (st === "stopping") {
-			this.clearAmbient();
-			return null;
-		}
-		if (st !== "idle") return st === "cooldown" ? 1 : AMBIENT_RETRY_MS;
-		if (this.ambientPending !== pending) return null;
-		if (!(await this.hasUnansweredUser())) {
-			if (this.ambientPending === pending) this.ambientPending = null;
-			return null;
-		}
-		if (this.stopping || this.changing || this.ambientPending !== pending) return null;
-		const row = groupMessage(this.db, this.config.groupChatId, pending.row.message_id) ?? pending.row;
-		const speak = await this.decideAmbient(row);
-		if (this.ambientPending !== pending) return null;
-		if (!speak || this.stopping) {
-			this.ambientPending = null;
-			return null;
-		}
-		if (this.changing) return AMBIENT_RETRY_MS;
-		const after = await this.samplingState();
-		if (after === "stopping") {
-			this.clearAmbient();
-			return null;
-		}
-		if (after !== "idle") return after === "cooldown" ? 1 : AMBIENT_RETRY_MS;
-		if (this.ambientPending !== pending || !(await this.hasUnansweredUser())) {
-			if (this.ambientPending === pending) this.ambientPending = null;
-			return null;
-		}
-		this.ambientPending = null;
-		await this.conversation.submit({ type: "continue", requestId: `ambient:${pending.updateId}` }, bg);
-		return null;
-	}
 	async admitTelegram(input: IncomingMessage): Promise<TriggerResult> {
 		if (this.stopping || this.changing) return "skipped_stopping";
 		const { row, kind, direct } = input;
@@ -450,52 +390,19 @@ export class BotRuntime {
 		);
 		if (existing) return existing.type === "input" ? "started" : "recorded";
 		let speak = Boolean(direct);
-		let latch = false;
-		let retryDelay = 0;
-		const pending = !direct && kind === "inserted" && this.deps.decider ? { updateId: input.updateId, row } : null;
+		let retry: number | undefined;
 		let media: { notes: string[]; images: ImageContent[] } | undefined;
-		if (direct) this.clearAmbient();
+		const candidate = { updateId: input.updateId, row };
+		if (direct) this.ambient.clear();
 		else if (kind === "inserted") {
 			if (!this.deps.decider) speak = !row.is_bot;
 			else {
-				const st = await this.samplingState();
-				if (st === "stopping") return "skipped_stopping";
-				this.clearAmbient();
-				if (st === "idle" && !this.ambientRun) {
-					this.ambientPending = pending;
-					let finish!: () => void;
-					const run = new Promise<void>((r) => {
-						finish = r;
-					});
-					this.ambientRun = run;
-					try {
-						const decided = await this.decideAmbient(row);
-						if (this.stopping || this.changing) return "skipped_stopping";
-						if (this.ambientPending === pending && decided) {
-							const after = await this.samplingState();
-							if (after === "stopping") return "skipped_stopping";
-							if (this.ambientPending === pending) {
-								if (after === "idle") {
-									speak = true;
-									media = await this.mediaForTurn(row, true, kind);
-									if (this.stopping || this.changing) return "skipped_stopping";
-									if (this.ambientPending !== pending) speak = false;
-								} else {
-									latch = true;
-									retryDelay = after === "cooldown" ? 0 : AMBIENT_RETRY_MS;
-								}
-							}
-						}
-					} finally {
-						if (this.ambientPending === pending) this.ambientPending = null;
-						if (this.ambientRun === run) this.ambientRun = undefined;
-						finish();
-						if (this.ambientPending) this.scheduleAmbient();
-					}
-				} else {
-					latch = true;
-					retryDelay = st === "busy" || st === "compacting" ? AMBIENT_RETRY_MS : 0;
-				}
+				const verdict = await this.ambient.admit(candidate, async () => {
+					media = await this.mediaForTurn(row, true, kind);
+				});
+				if (verdict.kind === "stopping") return "skipped_stopping";
+				speak = verdict.kind === "speak";
+				if (verdict.kind === "record") retry = verdict.retry;
 			}
 		}
 		const { notes, images } = media ?? (await this.mediaForTurn(row, speak, kind));
@@ -520,12 +427,7 @@ export class BotRuntime {
 				: { type: "write", requestId, entry: { kind: "telegram.message", model, data } },
 			bg,
 		);
-		if (latch && pending && !this.stopping && !this.changing && this.deps.decider) {
-			if (!this.ambientPending || pending.updateId >= this.ambientPending.updateId) {
-				this.ambientPending = pending;
-				this.scheduleAmbient(retryDelay);
-			}
-		}
+		if (retry !== undefined && this.deps.decider) this.ambient.defer(candidate, retry);
 		return speak ? "started" : "recorded";
 	}
 	private async repairReply(ctx: Context) {
@@ -561,7 +463,7 @@ export class BotRuntime {
 			const prev = this.models;
 			this.models = cand;
 			this.deps.decider = decider;
-			if (!decider) this.clearAmbient();
+			if (!decider) this.ambient.clear();
 			await prev.settleCredentialWrites().catch(() => {});
 		} catch (err) {
 			await cand.settleCredentialWrites().catch(() => {});
@@ -581,7 +483,7 @@ export class BotRuntime {
 			return fail("failed");
 		} finally {
 			this.changing = false;
-			this.scheduleAmbient();
+			this.ambient.kick();
 		}
 	}
 	async changeModelForControl(prov: string, id: string, persist: (s: ModelSel) => { rollback(): void }) {
@@ -602,7 +504,7 @@ export class BotRuntime {
 				const same = prov === this.bot.provider && id === this.bot.model;
 				const epoch = same ? (await this.state()).epoch : await this.configureModel(sel, "switch");
 				Object.assign(this.bot, sel);
-				this.clearAmbient();
+				this.ambient.clear();
 				return { ok: true as const, epoch, reasoningEffort: sel.reasoningEffort };
 			} catch {
 				write?.rollback();
@@ -625,7 +527,7 @@ export class BotRuntime {
 	}
 	newSessionForControl() {
 		return this.runControl(async () => {
-			this.clearAmbient();
+			this.ambient.clear();
 			await this.conversation.abort(bg);
 			await this.tasks?.clear();
 			this.setTyping(false);
@@ -660,7 +562,7 @@ export class BotRuntime {
 			await this.noteBoxReset();
 		} finally {
 			this.changing = false;
-			this.scheduleAmbient();
+			this.ambient.kick();
 		}
 	}
 	async resetBoxForControl() {
@@ -693,7 +595,7 @@ export class BotRuntime {
 		};
 		return this.conversation.submit(req, bg).then(
 			() => {
-				this.clearAmbient();
+				this.ambient.clear();
 				return true;
 			},
 			() => false,
@@ -701,7 +603,7 @@ export class BotRuntime {
 	}
 	async stop(): Promise<void> {
 		this.stopping = true;
-		this.clearAmbient();
+		this.ambient.clear();
 		this.setTyping(false);
 		clearInterval(this.cronId);
 		clearInterval(this.boxResetId);
@@ -709,7 +611,7 @@ export class BotRuntime {
 			await Promise.allSettled([
 				this.cronRun,
 				this.boxResetRun,
-				this.ambientRun,
+				this.ambient.stop(),
 				this.vision.stop(),
 				this.semantic?.stop(),
 			]);
