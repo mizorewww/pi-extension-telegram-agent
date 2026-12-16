@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { type AppConfig, MIN_COMPACTION_RESERVE } from "../config.ts";
 import { createDecider, type Decider } from "./decider.ts";
+import { googleWithDecisions } from "./gemini-decision.ts";
 
 export type PiModelDefaults = ReturnType<typeof loadPiModelDefaults>;
 type Category =
@@ -87,6 +88,7 @@ export async function createInstalledPiModelRuntime(
 		settingsManager,
 		resourceLoaderOptions: { noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true },
 	});
+	services.modelRuntime.registerNativeProvider(googleWithDecisions());
 	return services.modelRuntime;
 }
 

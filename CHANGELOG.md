@@ -3,6 +3,7 @@
 收拢为单一 Pi Durable 运行时，同时完整保留群聊归档、工作区、后台任务、语义检索、富文本发送与多模态媒体能力。
 
 - **运行时与接话路由**：普通群消息与编辑按 Telegram `update_id` 在单一 Pi Durable 会话中去重，管理命令与按钮回调不进入上下文；直接点名（@、回复或名称）及忙碌期间需回应的消息通过 `whenBusy: "steer"` 介入当前轮次。配置多模态 Pi classifier 判断模型时，支持自动传入近期媒体；忙碌或冷却期到达的未点名消息写入上下文并合并最新批次，待冷却结束后经 Pi 原生 `continue` 机制统一复判。未配置判断模型时，人类新消息直接触发回复，其他 bot 消息不触发。
+- **Gemini Decisions**：`decider.model` 可写 `google/gemini-decision-1` 或 `google/gemini-decision-2`，作为 Pi 原生 classifier 挂在 Pi 的 `google` provider 上并复用其认证，支持图片输入。接话判断逻辑收拢为单一 `AmbientGate`：同一时刻只做一次判断、只判断最新未点名消息，每条至多触发一轮回复。
 - **`/model` 菜单刷新**：管理员打开 `/model` 立即展示缓存菜单并后台异步同步 Pi 目录与认证，并发菜单共用同一轮同步，超时上限 20 秒；同步失败或超时保留原目录，切换 OAuth 模型前校验凭据，写回或切换异常时回滚配置并保留原模型与原上下文。
 - **后台任务、脚本与定时计划**：后台 `task` 工作流子会话（支持 `report` 汇报进展、`need_input` 或 `done`）与无模型消耗的 `job` 后台脚本均由 Pi Durable 持久化管理，与 `cron` 定时提醒统一通过 `/task` 查看，管理员可用 `/task cancel tN|jN|cN` 取消。
 - **工作区与沙箱**：rootless Docker 工作区支持空闲时每周一 05:00（按服务时区）自动重置，并支持模型调用 `sh_reset` 或管理员执行 `/box reset` 清空。

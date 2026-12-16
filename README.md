@@ -23,7 +23,7 @@ curl -fsSL https://github.com/mizorewww/pi-extension-telegram-agent/releases/lat
 
 - **Telegram** 包括 supergroup ID、管理员数字 user ID 与 BotFather 创建的 bot token。把 bot 加入群组后，为其开启群消息读取与发言权限。
 - **模型** 包括 Pi provider、模型、reasoning 档位，以及对应的 API key 或 OAuth 登录。已有 Pi 认证可直接复用。
-- **Bot 与工具** 包括名称、人设、可选的 Pi classifier 接话判断模型（如 `openrouter/google/gemini-decision-1` 或 `openrouter/~perplexity/pplx-decider-latest`）、冷却时间，以及发送、TinyFish 搜索、Code Mode、语义检索（`semantic`）、沙箱与后台任务工具开关。
+- **Bot 与工具** 包括名称、人设、可选的 Pi classifier 接话判断模型（如 `google/gemini-decision-2` 或 `openrouter/~perplexity/pplx-decider-latest`）、冷却时间，以及发送、TinyFish 搜索、Code Mode、语义检索（`semantic`）、沙箱与后台任务工具开关。
 - **媒体与沙箱** 包括媒体模式（`off` 或 `hybrid`）、每轮媒体上限 `media.max_per_turn` 与描述并发 `media.concurrency`，以及容器名称、镜像、资源配额和后台任务工作流（含 `AGENTS.md` 的目录、并发上限与超时）。
 - **运行参数** 包括时区、上下文预算、可选独立压缩模型（`compaction_model`）、请求超时、重试，以及原始更新与消息事件保留天数（`raw_update_retention_days`、`message_event_retention_days`）。
 
@@ -33,7 +33,7 @@ curl -fsSL https://github.com/mizorewww/pi-extension-telegram-agent/releases/lat
 
 Pi Telegram Agent 把带有人设的 AI 成员接入单个 Telegram 群，一次部署对应一个 bot。群友通过 @、回复或名称直接点名时，bot 在同群直接回应。配置 Pi classifier 判断模型后，其余未点名消息由分类器结合近期上下文与媒体决定是否接话；bot 忙碌或冷却期间到达的未点名消息先写入上下文并合并最新批次，待冷却结束后经 Pi 原生 `continue` 机制统一复判。未配置判断模型时，人类发来的新消息即使在忙碌期也会触发回应，其他 bot 的消息在此模式下不会触发，避免互聊循环。
 
-判断模型可使用任意已认证的 Pi classifier，例如 `openrouter/google/gemini-decision-1` 或 `openrouter/~perplexity/pplx-decider-latest`；模型支持图片输入时会自动附带近期媒体。标注好的判断示例属于部署数据，不进代码库。把 markdown 文件放进配置目录并用 `decider.examples_path` 指向它，仓库已在 `.gitignore` 中忽略 `decider-examples*.md`。[示例 gist](https://gist.github.com/mizorewww/1dc8c6d7f2e5e563e79ed910c009bae9) 提供了一套针对 pplx-decider 调校的示例，实测中 Gemini 不带示例表现更好。
+判断模型可使用任意已认证的 Pi classifier，例如 `google/gemini-decision-2`（直连 Gemini Decisions API，复用 Pi 的 `google` 认证）或 `openrouter/~perplexity/pplx-decider-latest`；模型支持图片输入时会自动附带近期媒体。标注好的判断示例属于部署数据，不进代码库。把 markdown 文件放进配置目录并用 `decider.examples_path` 指向它，仓库已在 `.gitignore` 中忽略 `decider-examples*.md`。[示例 gist](https://gist.github.com/mizorewww/1dc8c6d7f2e5e563e79ed910c009bae9) 提供了一套针对 pplx-decider 调校的示例，实测中 Gemini 不带示例表现更好。
 
 | 能力 | 使用方式 |
 |---|---|
