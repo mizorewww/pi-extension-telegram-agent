@@ -80,7 +80,7 @@ Environment=NO_PROXY=localhost,127.0.0.1
 
 保存后执行 `sudo telegram-agent restart`。这份 drop-in 在升级重装后仍然保留。
 
-再次执行安装命令即可升级。已有配置会进入向导供审阅，自动化部署可使用 `sudo bash /tmp/pi-telegram-agent-install.sh v1.4.0 --non-interactive` 跳过交互并由预检验证配置。
+再次执行安装命令即可升级。已有配置会进入向导供审阅，自动化部署可使用 `sudo bash /tmp/pi-telegram-agent-install.sh v1.4.1 --non-interactive` 跳过交互并由预检验证配置。
 
 | 内容 | 位置与所有者 |
 |---|---|
