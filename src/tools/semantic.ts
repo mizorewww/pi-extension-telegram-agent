@@ -330,7 +330,8 @@ export class SemanticIndex {
 		if (!Array.isArray(data) || data.length !== texts.length) throw new SemanticError("invalid_response");
 		const vectors: Float32Array[] = new Array(texts.length);
 		for (const item of data) {
-			const { index, embedding } = item ?? {};
+			// Proto3-backed endpoints such as Gemini omit the default index 0.
+			const { index = 0, embedding } = item ?? {};
 			if (
 				typeof index !== "number" ||
 				!Number.isInteger(index) ||
