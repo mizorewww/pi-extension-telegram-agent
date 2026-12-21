@@ -45,13 +45,13 @@ export function chatModelIssue(
 	runtime: Pick<ModelRuntime, "getModel" | "hasConfiguredAuth">,
 	provider: string,
 	id: string,
-	hybrid: boolean,
+	images: boolean,
 ): Category | null {
 	const model = runtime.getModel(provider, id);
 	if (!model) return "unknown_model";
 	if (!runtime.hasConfiguredAuth(provider)) return "unauthenticated_provider";
 	if (model.contextWindow <= MIN_COMPACTION_RESERVE) return "context_window_too_small";
-	if (hybrid && !model.input.includes("image")) return "image_input_unsupported";
+	if (images && !model.input.includes("image")) return "image_input_unsupported";
 	return null;
 }
 
@@ -60,7 +60,7 @@ export function preflightBotModels(config: AppConfig, runtime: ModelRuntime): { 
 	const fail = (category: Category, provider: string, model: string, purpose: string): never => {
 		throw new PiModelConfigurationError(category, provider, model, purpose);
 	};
-	const issue = chatModelIssue(runtime, bot.provider, bot.model, config.media.mode === "hybrid");
+	const issue = chatModelIssue(runtime, bot.provider, bot.model, config.media !== null);
 	if (issue) fail(issue, bot.provider, bot.model, "bot");
 	if (!getSupportedThinkingLevels(runtime.getModel(bot.provider, bot.model)!).includes(bot.reasoningEffort))
 		fail("unsupported_reasoning_effort", bot.provider, bot.model, "bot");

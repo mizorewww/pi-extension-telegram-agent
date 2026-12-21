@@ -27,7 +27,10 @@ export interface RetentionConfig {
 	rawUpdateDays: number;
 }
 
-export type MediaMode = "off" | "hybrid";
+export interface MediaConfig {
+	maxPerTurn: number;
+	concurrency: number;
+}
 
 export interface SemanticConfig {
 	provider: string;
@@ -76,7 +79,6 @@ export const configSchema = s.obj({
 	sticker_sets: s.opt(s.arr(text)),
 	media: s.opt(
 		s.obj({
-			mode: s.opt(s.oneOf(["off", "hybrid"])),
 			max_per_turn: range(0, 16),
 			concurrency: range(1, 16),
 		}),
@@ -249,7 +251,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 				timeoutMs: (raw.tasks.timeout_minutes ?? 45) * 60_000,
 			}
 		: null;
-	const mediaMode: MediaMode = raw.media?.mode ?? "off";
 	return {
 		configDir,
 		dataDir,
@@ -282,11 +283,9 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		},
 		semantic,
 		tinyfishApiKey,
-		media: {
-			mode: mediaMode,
-			maxPerTurn: raw.media?.max_per_turn ?? 2,
-			concurrency: raw.media?.concurrency ?? 2,
-		},
+		media: raw.media
+			? ({ maxPerTurn: raw.media.max_per_turn ?? 2, concurrency: raw.media.concurrency ?? 2 } as MediaConfig)
+			: null,
 		sandbox,
 		tasks,
 		retention: {

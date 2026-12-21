@@ -7,7 +7,7 @@ import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil
 import { clampThinkingLevel, contentText, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import { createNodePiImages } from "@earendil-works/pi-durable/images/pi-images/node";
-import type { BotConfig } from "../config.ts";
+import type { BotConfig, MediaConfig } from "../config.ts";
 import type { Database } from "../db/db.ts";
 import { errorCategory, log } from "../observability/log.ts";
 
@@ -21,12 +21,8 @@ const [DOWNLOAD_TIMEOUT_MS, FFMPEG_TIMEOUT_MS, MAX_BG_PENDING, RECENT_MAX, RECEN
 	30_000, 30_000, 64, 8, 60_000,
 ];
 const PROMPTS = {
-	photo:
-		"你在帮一个群聊 bot 理解图片。简短描述：实际可见内容、重要文字/OCR（尤其是界面和报错）、人物或物体、对聊天可能有用的信息、不确定的地方。2-3 句话以内，用中文，直接给描述不要客套。",
 	sticker:
 		'你在帮一个群聊 bot 理解一张 sticker（聊天表情贴图）。把它理解为一种聊天表达，输出短描述：communicative intent（想表达什么）、emotion、intensity、gesture/画面要点、可见文字。一两句话，用中文，例如"得意的赞同，smug/amused，中等强度"。直接给描述不要客套。',
-	video:
-		"你在帮一个群聊 bot 理解一段视频。下面是按时间顺序抽取的代表帧。综合描述动作或变化、人物与物体、重要文字/OCR、对聊天有用的信息和不确定处。2-3 句话以内，用中文，直接给描述不要客套；不要把单帧猜测说成确定的完整情节。",
 	videoSticker:
 		"你在帮一个群聊 bot 理解一个 video sticker。下面是按时间顺序抽取的代表帧。把它理解为聊天表达，概括动作变化、communicative intent、emotion、intensity、gesture/画面要点和可见文字。一两句话，用中文，直接给描述不要客套。",
 } as const;
@@ -56,10 +52,9 @@ export interface PreparedMediaImage {
 	image: ImageContent;
 	position?: number;
 }
-export type VisionKind = "photo" | "sticker" | "video";
 export interface VisionRecord {
 	model: string;
-	kind: VisionKind;
+	kind: "sticker";
 	text: string | null;
 	outcome: string;
 	at: number;
@@ -72,7 +67,6 @@ export interface MediaDownloadApi {
 	downloadFile(filePath: string, signal?: AbortSignal): Promise<Uint8Array>;
 }
 export type VisionModelRuntime = Pick<ModelRuntime, "getModel" | "completeSimple">;
-export type VisionMediaConfig = { mode: "off" | "hybrid"; maxPerTurn: number; concurrency?: number };
 type PrepareOk = Extract<PrepareMediaResult, { ok: true }>;
 
 const exec = promisify(execFile);
@@ -303,25 +297,25 @@ export class VisionService {
 	private readonly inFlightPrepare = new Map<string, Promise<PrepareMediaResult>>();
 	private readonly inFlightVision = new Map<string, Promise<string | null>>();
 	private readonly recentPrepared = new Map<string, { at: number; res: PrepareOk }>();
-	private readonly hybrid: boolean;
+	private readonly enabled: boolean;
 
 	constructor(
 		private readonly db: Database,
 		private readonly api: MediaDownloadApi,
 		private readonly getModels: () => VisionModelRuntime,
 		private readonly getBot: () => Pick<BotConfig, "provider" | "model">,
-		media: VisionMediaConfig,
+		media: MediaConfig | null,
 		options: { videoTranscoder?: boolean } = {},
 	) {
-		this.hybrid = media.mode === "hybrid";
-		const n = Math.max(1, Math.min(16, Math.trunc(media.concurrency ?? 2)));
+		this.enabled = media !== null;
+		const n = Math.max(1, Math.min(16, Math.trunc(media?.concurrency ?? 2)));
 		this.visionPool = createPool(n);
 		this.ffmpegPool = createPool(n);
 		this.videoTranscoder = options.videoTranscoder ?? inspectVideoTranscoder();
 	}
 
 	warnIfNoVideoTranscoder(): void {
-		if (this.hybrid && !this.videoTranscoder) log.warn("media", "video_transcoder_unavailable");
+		if (this.enabled && !this.videoTranscoder) log.warn("media", "video_transcoder_unavailable");
 	}
 	private mediaRow(id: string) {
 		return this.db.prepare("SELECT kind, mime, vision FROM media WHERE file_unique_id = ?").get(id) as
@@ -340,10 +334,6 @@ export class VisionService {
 		if (Date.now() - hit.at <= RECENT_TTL_MS) return hit.res;
 		this.recentPrepared.delete(key);
 		return null;
-	}
-	peekPrepared(ref: MediaRef): PrepareOk | null {
-		const key = ref.file_unique_id ?? ref.file_id ?? "";
-		return key ? this.getRecent(key) : null;
 	}
 	prepareImages(ref: MediaRef, waitMs?: number): Promise<PrepareMediaResult | null> {
 		if (this.ac.signal.aborted) return Promise.resolve({ ok: false, outcome: "aborted" });
@@ -416,7 +406,7 @@ export class VisionService {
 		return result;
 	}
 
-	private async describe(kind: VisionKind, images: readonly PreparedMediaImage[], videoSticker: boolean) {
+	private async describe(images: readonly PreparedMediaImage[], video: boolean) {
 		const bot = this.getBot();
 		const modelId = `${bot.provider}/${bot.model}`;
 		const models = this.getModels();
@@ -424,10 +414,11 @@ export class VisionService {
 		if (!model || !model.input.includes("image"))
 			return { text: null, outcome: "image_input_unsupported", model: modelId };
 		const effort = clampThinkingLevel(model, "off");
-		const prompt = PROMPTS[kind === "video" ? (videoSticker ? "videoSticker" : "video") : kind];
-		const content: (ImageContent | TextContent)[] = [{ type: "text", text: prompt }];
+		const content: (ImageContent | TextContent)[] = [
+			{ type: "text", text: video ? PROMPTS.videoSticker : PROMPTS.sticker },
+		];
 		for (const [i, img] of images.entries()) {
-			if (kind === "video")
+			if (video)
 				content.push({
 					type: "text",
 					text: `Frame ${i + 1}/${images.length} · ${Math.round((img.position ?? 0) * 100)}%`,
@@ -474,64 +465,40 @@ export class VisionService {
 		}
 	}
 
-	ensureVision(ref: MediaRef, waitMs?: number): Promise<string | null> {
-		if (!this.hybrid || this.ac.signal.aborted || !ref.file_unique_id) return Promise.resolve(null);
-		const id = ref.file_unique_id;
-		const work = dedupe(this.inFlightVision, id, async () => {
-			if (this.ac.signal.aborted) return null;
-			const row = this.mediaRow(id);
-			const [mKind, mMime] = [row?.kind ?? ref.kind, row?.mime ?? ref.mime];
-			if (!mKind || !isVisionMedia(mKind, mMime)) return null;
-			if (row?.vision) return readVisionText(row.vision) || null;
-			if (isVideoMedia(mKind, mMime) && !this.videoTranscoder) return null;
-			const kind: VisionKind = isVideoMedia(mKind, mMime) ? "video" : mKind === "sticker" ? "sticker" : "photo";
-			try {
-				return await this.visionPool(async () => {
-					if (this.ac.signal.aborted) return null;
-					const latest = this.mediaRow(id);
-					if (latest?.vision) return readVisionText(latest.vision) || null;
-					const prep = await this.prepareImages(ref);
-					if (this.ac.signal.aborted) return null;
-					const bot = this.getBot();
-					const res = prep?.ok
-						? await this.describe(kind, prep.images, kind === "video" && mKind === "sticker")
-						: {
-								text: null,
-								outcome: !prep || prep.outcome === "aborted" ? "media_download_aborted" : prep.outcome,
-								model: `${bot.provider}/${bot.model}`,
-							};
-					if (!this.ac.signal.aborted && (res.text || res.outcome === "unsupported_format")) {
-						const rec: VisionRecord = { model: res.model, kind, text: res.text, outcome: res.outcome, at: Date.now() };
-						this.db
-							.prepare(
-								"INSERT INTO media (file_unique_id, kind, mime, vision) VALUES (?, ?, ?, ?) ON CONFLICT(file_unique_id) DO UPDATE SET vision = excluded.vision",
-							)
-							.run(id, mKind, mMime ?? null, JSON.stringify(rec));
-					}
-					return res.text;
-				}, this.ac.signal);
-			} catch {
-				return null;
-			}
-		});
-		return raceTimeout(work, waitMs);
-	}
-
+	/** Describes a sticker once in the background: the catalog and later turns read the text. */
 	enqueue(ref: MediaRef): void {
 		const id = ref.file_unique_id;
-		if (
-			!this.hybrid ||
-			this.ac.signal.aborted ||
-			!id ||
-			this.inFlightVision.has(id) ||
-			this.inFlightVision.size >= MAX_BG_PENDING
-		)
-			return;
+		if (!this.enabled || this.ac.signal.aborted || !id || this.inFlightVision.has(id)) return;
+		if (this.inFlightVision.size >= MAX_BG_PENDING) return;
 		const row = this.mediaRow(id);
-		if (row?.vision) return;
 		const [kind, mime] = [row?.kind ?? ref.kind, row?.mime ?? ref.mime];
-		if (!kind || !isVisionMedia(kind, mime) || (isVideoMedia(kind, mime) && !this.videoTranscoder)) return;
-		void this.ensureVision(ref).catch(() => {});
+		if (row?.vision || kind !== "sticker" || !isVisionMedia(kind, mime)) return;
+		const video = isVideoMedia(kind, mime);
+		if (video && !this.videoTranscoder) return;
+		void dedupe(this.inFlightVision, id, () =>
+			this.visionPool(async () => {
+				if (this.ac.signal.aborted || this.mediaRow(id)?.vision) return null;
+				const prep = await this.prepareImages(ref);
+				if (this.ac.signal.aborted) return null;
+				const res = prep?.ok
+					? await this.describe(prep.images, video)
+					: { text: null, outcome: prep?.outcome ?? "media_download_aborted", model: "" };
+				if (this.ac.signal.aborted || !(res.text || res.outcome === "unsupported_format")) return null;
+				const rec: VisionRecord = {
+					model: res.model,
+					kind: "sticker",
+					text: res.text,
+					outcome: res.outcome,
+					at: Date.now(),
+				};
+				this.db
+					.prepare(
+						"INSERT INTO media (file_unique_id, kind, mime, vision) VALUES (?, ?, ?, ?) ON CONFLICT(file_unique_id) DO UPDATE SET vision = excluded.vision",
+					)
+					.run(id, kind, mime ?? null, JSON.stringify(rec));
+				return res.text;
+			}, this.ac.signal),
+		).catch(() => {});
 	}
 
 	async stop(): Promise<void> {

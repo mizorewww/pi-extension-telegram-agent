@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT as bg, type Context } from "@earendil-works/chord/context";
-import { clampThinkingLevel, contentText, type ImageContent } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, contentText, type ImageContent, type TextContent } from "@earendil-works/pi-ai";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import * as pi from "@earendil-works/pi-durable";
@@ -45,6 +45,10 @@ const DECIDER_MAX_MEDIA = 4;
 const DECIDER_MEDIA_WAIT_MS = 3_000;
 const FOREGROUND_IMAGE_WAIT_MS = 5_000;
 const MAX_NOTED_MEDIA = 256;
+type TurnMedia = {
+	notes: { id: number; text: string }[];
+	images: { id: number; parts: (TextContent | ImageContent)[] }[];
+};
 const AMBIG = /no_retry|interrupted|restart_limit|aborted|blocked/;
 const fail = <C extends string>(code: C) => ({ ok: false as const, code });
 
@@ -102,7 +106,7 @@ export class BotRuntime {
 	}
 	async init(): Promise<void> {
 		await this.workBox?.ensure();
-		if (this.config.media.maxPerTurn > 0) this.vision.warnIfNoVideoTranscoder();
+		if (this.config.media) this.vision.warnIfNoVideoTranscoder();
 		const b = this.bot;
 		this.stickers = await loadStickers(this.db, this.deps.api, b.stickerSets);
 		const registry = pi.createRegistry();
@@ -278,10 +282,6 @@ export class BotRuntime {
 			this.notedMedia.delete(oldest);
 		}
 	}
-	private markNoted(messageId: number, note: string): string {
-		this.rememberNoted(messageId);
-		return note;
-	}
 	private cachedNote(row: MessageRow): string | null {
 		const m = parseMedia(row.media);
 		const t = m?.kind ? readVisionText(this.mediaMeta(m.file_unique_id)?.vision) : "";
@@ -309,51 +309,55 @@ export class BotRuntime {
 			return prep?.ok ? [{ messageId: item.messageId, kind: item.kind, images: prep.images }] : [];
 		});
 	}
-	private async mediaForTurn(row: MessageRow, speak: boolean, kind: "inserted" | "edited") {
-		const [notes, images] = [[] as string[], [] as ImageContent[]];
-		const maxMedia = this.config.media.mode === "hybrid" ? Math.max(0, this.config.media.maxPerTurn) : 0;
+	/**
+	 * Media the model has not seen yet. A described sticker goes in as text; any other image or video
+	 * goes in as images when the bot is asked to speak: the message itself, the one it replies to, and
+	 * media from the last ten minutes, up to media.max_per_turn images.
+	 */
+	private async mediaForTurn(row: MessageRow, speak: boolean, kind: "inserted" | "edited"): Promise<TurnMedia> {
+		const out: TurnMedia = { notes: [], images: [] };
 		if (!speak) {
-			if (kind === "inserted") {
-				const n = this.cachedNote(row);
-				if (n) return { notes: [this.markNoted(row.message_id, n)], images };
-				if (maxMedia > 0) {
-					const m = parseMedia(row.media);
-					if (m && isVisionMedia(m.kind, m.mime)) this.vision.enqueue(m);
-				}
-			}
-			return { notes, images };
+			const note = kind === "inserted" ? this.cachedNote(row) : null;
+			if (note) out.notes.push({ id: row.message_id, text: note });
+			else if (kind === "inserted") this.describeSticker(row);
+			return out;
 		}
 		const rid = row.reply_to_message_id;
 		const reply = rid != null && rid !== row.message_id ? groupMessage(this.db, this.config.groupChatId, rid) : null;
+		const recent = recentGroupMessages(this.db, this.config.groupChatId, 6, row.message_id - 1)
+			.filter(
+				(x) => x.message_id !== reply?.message_id && row.date - x.date <= 600 && !this.notedMedia.has(x.message_id),
+			)
+			.reverse();
+		let budget = this.config.media?.maxPerTurn ?? 0;
 		const seen = new Set<string>();
-		let handled = 0;
-		for (const item of reply ? [row, reply] : [row]) {
-			const n = this.cachedNote(item);
-			if (n) {
-				notes.push(this.markNoted(item.message_id, n));
+		for (const item of [row, ...(reply ? [reply] : []), ...recent]) {
+			const note = this.cachedNote(item);
+			if (note) {
+				out.notes.push({ id: item.message_id, text: note });
 				continue;
 			}
-			if (handled >= maxMedia || images.length >= maxMedia) continue;
+			this.describeSticker(item);
 			const m = parseMedia(item.media);
 			const key = m?.file_unique_id ?? m?.file_id ?? "";
-			if (!m || !isVisionMedia(m.kind, m.mime) || !key || seen.has(key)) continue;
+			if (budget <= 0 || !m || !isVisionMedia(m.kind, m.mime) || !key || seen.has(key)) continue;
 			seen.add(key);
-			handled++;
 			const prep = await this.vision.prepareImages(m, FOREGROUND_IMAGE_WAIT_MS).catch(() => null);
-			if (prep?.ok && prep.images.length) {
-				for (const img of prep.images.slice(0, maxMedia - images.length)) images.push(img.image);
-				this.rememberNoted(item.message_id);
-			}
-			this.vision.enqueue(m);
+			if (!prep?.ok || !prep.images.length) continue;
+			const images = prep.images.slice(0, budget).map((x) => x.image);
+			budget -= images.length;
+			out.images.push({
+				id: item.message_id,
+				parts: [{ type: "text", text: `[media #${item.message_id}]` }, ...images],
+			});
 		}
-		const recentNotes: string[] = [];
-		for (const x of recentGroupMessages(this.db, this.config.groupChatId, 6, row.message_id - 1)) {
-			if (x.message_id === reply?.message_id || row.date - x.date > 600 || this.notedMedia.has(x.message_id)) continue;
-			const n = this.cachedNote(x);
-			if (n) recentNotes.push(this.markNoted(x.message_id, n));
-		}
-		if (recentNotes.length) notes.unshift(...recentNotes);
-		return { notes, images };
+		out.notes.sort((x, y) => x.id - y.id);
+		out.images.sort((x, y) => x.id - y.id);
+		return out;
+	}
+	private describeSticker(row: MessageRow): void {
+		const m = parseMedia(row.media);
+		if (m?.kind === "sticker") this.vision.enqueue(m);
 	}
 	private async decideAmbient(row: MessageRow): Promise<boolean> {
 		const decider = this.deps.decider;
@@ -387,7 +391,7 @@ export class BotRuntime {
 		if (existing) return existing.type === "input" ? "started" : "recorded";
 		let speak = Boolean(direct);
 		let retry: number | undefined;
-		let media: { notes: string[]; images: ImageContent[] } | undefined;
+		let media: TurnMedia | undefined;
 		const candidate = { updateId: input.updateId, row };
 		if (direct) this.ambient.clear();
 		else if (kind === "inserted") {
@@ -408,8 +412,9 @@ export class BotRuntime {
 			kind === "edited"
 				? `[message_edit #${row.message_id}]${editRep} ${truncateWellFormed(row.text ?? row.caption ?? "", 4_000) || "[empty]"}`
 				: truncateWellFormed(renderMessages(this.db, [row]), 4_000);
-		const text = [line, ...notes].join("\n");
-		const content = images.length > 0 ? [{ type: "text" as const, text }, ...images] : text;
+		const text = [line, ...notes.map((n) => n.text)].join("\n");
+		const content =
+			speak && images.length ? [{ type: "text" as const, text }, ...images.flatMap((i) => i.parts)] : text;
 		const m = parseMedia(row.media);
 		const sid = m?.kind === "sticker" ? this.mediaMeta(m.file_unique_id)?.short_id : null;
 		const stickerNote = sid ? `${SYSTEM_NOTE_LABEL} #${row.message_id} sticker id=${sid}` : undefined;
@@ -423,6 +428,8 @@ export class BotRuntime {
 				: { type: "write", requestId, entry: { kind: "telegram.message", model, data } },
 			bg,
 		);
+		for (const n of notes) this.rememberNoted(n.id);
+		if (speak) for (const i of images) this.rememberNoted(i.id);
 		if (retry !== undefined && this.deps.decider) this.ambient.defer(candidate, retry);
 		return speak ? "started" : "recorded";
 	}
@@ -484,7 +491,7 @@ export class BotRuntime {
 	}
 	async changeModelForControl(prov: string, id: string, persist: (s: ModelSel) => { rollback(): void }) {
 		if (this.stopping || this.changing) return fail(this.stopping ? "stopping" : "busy");
-		const issue = chatModelIssue(this.models, prov, id, this.config.media.mode === "hybrid");
+		const issue = chatModelIssue(this.models, prov, id, this.config.media !== null);
 		if (issue) return fail(issue);
 		const model = this.models.getModel(prov, id)!;
 		const sel = { provider: prov, model: id, reasoningEffort: clampThinkingLevel(model, this.bot.reasoningEffort) };

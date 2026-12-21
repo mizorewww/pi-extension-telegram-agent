@@ -4,6 +4,7 @@
 - **Breaking**：删除只写不读的 `message_events`（含 3 个 trigger）与 `message_revisions` 表，以及 `message_event_retention_days`。首次启动自动 DROP；`messages` 仍保存每条消息的最新内容。升级前从配置删掉 `message_event_retention_days`。
 - **Breaking**：删除 `context_window`。`compaction_threshold`（默认 32768）是唯一的上下文预算：上下文超过它即压缩；模型窗口减去 16384 预留更小时按 Pi 原生规则提前压缩。升级前从配置删掉 `context_window`。
 - **Breaking**：删除 `decider.examples_path`。判断示例只在 pplx-decider 上有用，Gemini Decisions 不带示例表现更好。升级前从配置删掉该字段。
+- **Breaking**：删除 `media.mode`，有 `media` 配置块即启用。照片与视频不再在后台另写文字描述（省掉每条媒体一次 LLM 调用）：接话时把当前消息、被回复消息与近 10 分钟内尚未看过的媒体直接作为图片交给聊天模型，每张标注 `#消息号`，总数受 `max_per_turn` 限制；只有贴纸仍写一次描述，供贴纸目录与后续上下文使用。判断模型选择不接话时，预取的图片不再被误记为已看过。升级前从配置删掉 `media.mode`（原 `"off"` 则删掉整个 `media` 块）。
 - 修复上下文接近压缩阈值时摘要请求被截断（`Summarization hit the token limit`）的问题：压缩阈值对应的窗口上限只决定何时触发压缩，摘要调用改按模型真实窗口预留输出空间。
 
 # v1.4.1

@@ -412,12 +412,10 @@ async function main() {
 	} else delete config.decider;
 
 	step(4, "图片和视频");
-	config.media ??= {};
-	config.media.mode = await choose("媒体模式", ["off", "hybrid"], config.media.mode ?? "off");
-	if (config.media.mode === "hybrid") {
-		print("hybrid 模式由聊天模型为每个新媒体写一次文字描述，聊天模型需要支持图片输入。");
+	if (await yes("把图片和视频直接交给聊天模型？（模型需支持图片输入）", Boolean(config.media))) {
+		config.media ??= {};
 		await advanced("媒体参数", config.media, properties.media.properties, { max_per_turn: 2, concurrency: 2 });
-	} else config.media = { mode: "off" };
+	} else delete config.media;
 
 	step(5, "工作沙箱和后台任务");
 	if (config.tools.sandbox) {

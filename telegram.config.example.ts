@@ -61,16 +61,15 @@ export default {
 	// Each workflow directory contains AGENTS.md instructions for a native Pi child conversation.
 	// tasks: { workflows: { search: "~/pi-tasks/search" }, max_running: 2, timeout_minutes: 45 },
 
-	// ===== Media: how images and videos reach a model =====
-	// "off" (default): media are text placeholders such as [photo].
-	// "hybrid" (recommended): the chat model, which must accept image input, describes each new
-	//   image / video once as text. With tools.sandbox the bot can look closer itself: tg_download puts
-	//   the file in /work and Pi's read shows it the image.
-	// Voice, audio, files and TGS animated stickers stay placeholders. Videos need ffmpeg.
+	// ===== Media: images and videos for a chat model with image input =====
+	// Without this block media are text placeholders such as [图片]. With it, a turn the bot answers
+	// carries the images it has not seen yet: the message, the one it replies to, and the last ten
+	// minutes. Stickers are described once as text, for the sticker catalog and later turns.
+	// tg_download (tools.sandbox) fetches a file for a closer look. Videos need ffmpeg.
+	// Voice, audio, files and TGS animated stickers stay placeholders.
 	media: {
-		mode: "off",
-		max_per_turn: 2, // new media described per turn (default 2)
-		concurrency: 2, // parallel vision calls or downloads / frame extractions
+		max_per_turn: 2, // images per turn (video frames count)
+		concurrency: 2, // parallel downloads, frame extractions and sticker descriptions
 	},
 
 	// ===== Retention =====

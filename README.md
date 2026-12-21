@@ -17,14 +17,14 @@ curl -fsSL https://github.com/mizorewww/pi-extension-telegram-agent/releases/lat
 
 ## 准备好这些信息
 
-服务器环境需要 **Linux x86_64、systemd 与 sudo 权限**。安装器依赖 `curl`、`tar` 和 `xz`。启用 `hybrid` 媒体模式处理视频与动态贴纸时，主机需安装 `ffmpeg` 和 `ffprobe` 用于抽帧。启用工作区沙箱时，主机还需安装 Docker CLI、`dockerd-rootless.sh`、`rootlesskit`、`slirp4netns`、`newuidmap` 与 `newgidmap`。
+服务器环境需要 **Linux x86_64、systemd 与 sudo 权限**。安装器依赖 `curl`、`tar` 和 `xz`。配置 `media` 处理视频与动态贴纸时，主机需安装 `ffmpeg` 和 `ffprobe` 用于抽帧。启用工作区沙箱时，主机还需安装 Docker CLI、`dockerd-rootless.sh`、`rootlesskit`、`slirp4netns`、`newuidmap` 与 `newgidmap`。
 
 配置向导会依次收集以下设置。
 
 - **Telegram** 包括 supergroup ID、管理员数字 user ID 与 BotFather 创建的 bot token。把 bot 加入群组后，为其开启群消息读取与发言权限。
 - **模型** 包括 Pi provider、模型、reasoning 档位，以及对应的 API key 或 OAuth 登录。已有 Pi 认证可直接复用。
 - **Bot 与工具** 包括名称、人设、可选的 Pi classifier 接话判断模型（如 `google/gemini-decision-2` 或 `openrouter/~perplexity/pplx-decider-latest`）、冷却时间，以及发送、TinyFish 搜索、Code Mode、语义检索（`semantic`）、沙箱与后台任务工具开关。
-- **媒体与沙箱** 包括媒体模式（`off` 或 `hybrid`）、每轮媒体上限 `media.max_per_turn` 与描述并发 `media.concurrency`，以及容器名称、镜像、资源配额和后台任务工作流（含 `AGENTS.md` 的目录、并发上限与超时）。
+- **媒体与沙箱** 包括是否启用 `media`、每轮图片上限 `media.max_per_turn` 与下载/描述并发 `media.concurrency`，以及容器名称、镜像、资源配额和后台任务工作流（含 `AGENTS.md` 的目录、并发上限与超时）。
 - **运行参数** 包括时区、上下文预算、请求超时、重试，以及原始更新保留天数（`raw_update_retention_days`）。
 
 每个配置步骤都会提供当前值与默认值。最终审阅会展示即将保存的设置，凭据采用隐藏输入与脱敏显示。
@@ -38,7 +38,7 @@ Pi Telegram Agent 把带有人设的 AI 成员接入单个 Telegram 群，一次
 | 能力 | 使用方式 |
 |---|---|
 | 群聊表达 | 普通格式文本（`send.message`）、Telegram 富文本长文与公式排版（`send.rich`，不支持时自动回退分段发送）、贴纸、reaction，以及沙箱生成的图片和文件 |
-| 图片与视频 | `hybrid` 模式将当前消息及被回复消息中的媒体直接传给支持图片输入的聊天模型，同时缓存各媒体的视觉文字描述供历史与复用场景使用；视频和动态贴纸依赖主机 `ffmpeg`/`ffprobe` 抽帧。核对原图或其他文件可用 `tg_download` 下载到沙箱后由 `read` 查看 |
+| 图片与视频 | 配置 `media` 后，接话时把当前消息、被回复消息和近 10 分钟内尚未看过的媒体直接传给支持图片输入的聊天模型；贴纸额外写一次文字描述，供贴纸目录与后续上下文使用；视频和动态贴纸依赖主机 `ffmpeg`/`ffprobe` 抽帧。核对原图或其他文件可用 `tg_download` 下载到沙箱后由 `read` 查看 |
 | 搜索与归档 | TinyFish 检索公开网页；`tg_messages` 按发送者、时间、回复关系、媒体类型与关键词检索本群归档，配置 `semantic`（需开启 Code Mode）后复用已认证 Pi provider 的 OpenAI 兼容 `/embeddings` 接口与归档库内已有对话窗口索引做语义召回 |
 | 定时提醒 | `cron` 管理相对时长、ISO 时间单次提醒或 5 段 cron 周期提醒，跨重启与 `/new` 保留 |
 | 沙箱与后台任务 | rootless Docker 沙箱提供 Pi 原生 `read`、`write`、`edit`、`bash`（及可选 `codemode`），空闲时每周一 05:00（按服务时区）自动重置，也可由模型调用 `sh_reset` 清空。耗时调研交给基于 `AGENTS.md` 的 `task` 子会话（通过 `report` 汇报进展、追问或结果），耗时脚本交给不消耗模型 token 的 `job` 在后台可恢复执行 |
