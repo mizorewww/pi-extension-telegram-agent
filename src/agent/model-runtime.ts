@@ -17,8 +17,7 @@ type Category =
 	| "unauthenticated_provider"
 	| "unsupported_reasoning_effort"
 	| "image_input_unsupported"
-	| "context_window_too_small"
-	| "compaction_window_too_small";
+	| "context_window_too_small";
 
 export function loadPiModelDefaults(projectRoot: string, agentDir = getAgentDir()) {
 	const settings = SettingsManager.create(projectRoot, agentDir);
@@ -65,14 +64,6 @@ export function preflightBotModels(config: AppConfig, runtime: ModelRuntime): { 
 	if (issue) fail(issue, bot.provider, bot.model, "bot");
 	if (!getSupportedThinkingLevels(runtime.getModel(bot.provider, bot.model)!).includes(bot.reasoningEffort))
 		fail("unsupported_reasoning_effort", bot.provider, bot.model, "bot");
-	if (bot.compactionModel) {
-		const { provider, model } = bot.compactionModel;
-		const summary = runtime.getModel(provider, model);
-		if (!summary) fail("unknown_model", provider, model, "compaction");
-		if (!runtime.hasConfiguredAuth(provider)) fail("unauthenticated_provider", provider, model, "compaction");
-		if (summary!.contextWindow <= bot.compactionThreshold)
-			fail("compaction_window_too_small", provider, model, "compaction");
-	}
 	return { decider: bot.decider ? createDecider(runtime, bot.decider, bot.name) : null };
 }
 

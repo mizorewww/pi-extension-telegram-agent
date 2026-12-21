@@ -1,10 +1,9 @@
-import { type Api, clampThinkingLevel, type Model, type Models } from "@earendil-works/pi-ai";
+import type { Models } from "@earendil-works/pi-ai";
 
 export interface GuardModelsOptions {
 	timeoutMs: number;
 	mainModel?: { provider: string; id: string };
 	contextWindow?: number;
-	summaryModel?: Model<Api>;
 }
 
 const withTimeout = (signal: AbortSignal | undefined, timeoutMs: number): AbortSignal => {
@@ -22,18 +21,8 @@ export function guardModels(models: Models, getOptions: () => GuardModelsOptions
 	};
 	const streamSimple: Models["streamSimple"] = (model, context, options) =>
 		models.streamSimple(model, context, { ...options, signal: withTimeout(options?.signal, getOptions().timeoutMs) });
-	const completeSimple: Models["completeSimple"] = (model, context, options) => {
-		const { summaryModel: summary, timeoutMs } = getOptions();
-		const signal = withTimeout(options?.signal, timeoutMs);
-		if (!summary) return models.completeSimple(model, context, { ...options, signal });
-		const effort = clampThinkingLevel(summary, "off");
-		return models.completeSimple(summary, context, {
-			...options,
-			signal,
-			reasoning: effort === "off" ? undefined : effort,
-			maxTokens: options?.maxTokens != null ? Math.min(options.maxTokens, summary.maxTokens) : summary.maxTokens,
-		});
-	};
+	const completeSimple: Models["completeSimple"] = (model, context, options) =>
+		models.completeSimple(model, context, { ...options, signal: withTimeout(options?.signal, getOptions().timeoutMs) });
 	return new Proxy(models, {
 		get(target, property) {
 			if (property === "getModel") return getModel;

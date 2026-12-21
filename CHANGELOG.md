@@ -1,3 +1,7 @@
+# Unreleased
+
+- **Breaking**：删除 `compaction_model`。上下文压缩始终使用当前聊天模型，复用同一 prompt cache，不再引入第二个可能单独下线的模型依赖。升级前从 `telegram.config.ts` 删掉 `compaction_model` 一行，否则启动报 `unknown field`。
+
 # v1.4.1
 
 - 修复语义检索对接 Gemini OpenAI 兼容 `/embeddings`（如 `gemini-embedding-2`）时，因响应省略首项 `index: 0` 而整批判为无效、索引一直失败的问题。

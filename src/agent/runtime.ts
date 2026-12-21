@@ -146,9 +146,6 @@ export class BotRuntime {
 				timeoutMs: b.providerTimeoutMs,
 				mainModel: { provider: b.provider, id: b.model },
 				contextWindow: this.win(true),
-				summaryModel: b.compactionModel
-					? this.models.getModel(b.compactionModel.provider, b.compactionModel.model)
-					: undefined,
 			}));
 		const settings = (): pi.HarnessSettings => ({
 			stream: { cacheRetention: b.cacheRetention, timeoutMs: b.providerTimeoutMs, maxRetries: 0 },

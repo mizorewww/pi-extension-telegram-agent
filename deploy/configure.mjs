@@ -474,16 +474,6 @@ async function main() {
 		Object.keys(defaults).filter((key) => key !== "reasoning_effort"),
 	);
 
-	if (await yes("单独指定压缩模型？", Boolean(config.compaction_model))) {
-		config.compaction_model = await ask(
-			"压缩模型（provider/model）",
-			config.compaction_model ?? config.provider + "/" + config.model,
-			properties.compaction_model,
-		);
-		const id = config.compaction_model.split("/")[0];
-		await authenticate(id, runtime.getProvider(id));
-	} else delete config.compaction_model;
-
 	step(7, "审阅和保存");
 	category = "invalid_configuration";
 	print("最终配置（密钥不显示）：\nexport default " + render(config) + ";");

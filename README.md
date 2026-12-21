@@ -25,7 +25,7 @@ curl -fsSL https://github.com/mizorewww/pi-extension-telegram-agent/releases/lat
 - **模型** 包括 Pi provider、模型、reasoning 档位，以及对应的 API key 或 OAuth 登录。已有 Pi 认证可直接复用。
 - **Bot 与工具** 包括名称、人设、可选的 Pi classifier 接话判断模型（如 `google/gemini-decision-2` 或 `openrouter/~perplexity/pplx-decider-latest`）、冷却时间，以及发送、TinyFish 搜索、Code Mode、语义检索（`semantic`）、沙箱与后台任务工具开关。
 - **媒体与沙箱** 包括媒体模式（`off` 或 `hybrid`）、每轮媒体上限 `media.max_per_turn` 与描述并发 `media.concurrency`，以及容器名称、镜像、资源配额和后台任务工作流（含 `AGENTS.md` 的目录、并发上限与超时）。
-- **运行参数** 包括时区、上下文预算、可选独立压缩模型（`compaction_model`）、请求超时、重试，以及原始更新与消息事件保留天数（`raw_update_retention_days`、`message_event_retention_days`）。
+- **运行参数** 包括时区、上下文预算、请求超时、重试，以及原始更新与消息事件保留天数（`raw_update_retention_days`、`message_event_retention_days`）。
 
 每个配置步骤都会提供当前值与默认值。最终审阅会展示即将保存的设置，凭据采用隐藏输入与脱敏显示。
 
@@ -43,7 +43,7 @@ Pi Telegram Agent 把带有人设的 AI 成员接入单个 Telegram 群，一次
 | 定时提醒 | `cron` 管理相对时长、ISO 时间单次提醒或 5 段 cron 周期提醒，跨重启与 `/new` 保留 |
 | 沙箱与后台任务 | rootless Docker 沙箱提供 Pi 原生 `read`、`write`、`edit`、`bash`（及可选 `codemode`），空闲时每周一 05:00（按服务时区）自动重置，也可由模型调用 `sh_reset` 清空。耗时调研交给基于 `AGENTS.md` 的 `task` 子会话（通过 `report` 汇报进展、追问或结果），耗时脚本交给不消耗模型 token 的 `job` 在后台可恢复执行 |
 
-普通群消息和编辑按 Telegram 的 `update_id` 在单一 Pi Durable 运行时中去重，不再重放 `message_events` 事件流；控制命令和按钮回调不进入模型上下文。生成期间到达的需回复消息通过 `whenBusy: "steer"` 介入当前轮次。Pi Durable 负责会话、持久化、去重、介入、压缩、工具与后台任务恢复；Telegram 适配层负责归档、编辑记录、媒体下载与缓存、轮询交接、路由、公开发送与管理命令。上下文压缩默认使用当前聊天模型，也可通过 `compaction_model` 指定其他已认证模型。
+普通群消息和编辑按 Telegram 的 `update_id` 在单一 Pi Durable 运行时中去重，不再重放 `message_events` 事件流；控制命令和按钮回调不进入模型上下文。生成期间到达的需回复消息通过 `whenBusy: "steer"` 介入当前轮次。Pi Durable 负责会话、持久化、去重、介入、压缩、工具与后台任务恢复；Telegram 适配层负责归档、编辑记录、媒体下载与缓存、轮询交接、路由、公开发送与管理命令。上下文压缩始终使用当前聊天模型，复用同一 prompt cache。
 
 ## 使用与维护
 
