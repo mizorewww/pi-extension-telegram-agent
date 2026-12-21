@@ -21,12 +21,10 @@ export const CONFIG_DEFAULTS = {
 	provider_timeout_ms: 300_000,
 	provider_retries: 2,
 	raw_update_retention_days: 30,
-	message_event_retention_days: 365,
 } as const;
 
 export interface RetentionConfig {
 	rawUpdateDays: number;
-	messageEventDays: number;
 }
 
 export type MediaMode = "off" | "hybrid";
@@ -103,7 +101,6 @@ export const configSchema = s.obj({
 		}),
 	),
 	raw_update_retention_days: s.opt(s.num({ minimum: 1, maximum: 3650 })),
-	message_event_retention_days: s.opt(s.num({ minimum: 1, maximum: 3650 })),
 	telegram_admins: s.opt(s.arr(s.int({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }), { uniqueItems: true })),
 });
 const configValidator = s.compile(configSchema);
@@ -304,7 +301,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		tasks,
 		retention: {
 			rawUpdateDays: raw.raw_update_retention_days,
-			messageEventDays: raw.message_event_retention_days,
 		},
 		telegramAdmins: raw.telegram_admins ?? [],
 	};

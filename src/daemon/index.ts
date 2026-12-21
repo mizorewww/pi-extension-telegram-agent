@@ -31,7 +31,7 @@ async function main(): Promise<void> {
 	setDaemonState(db, "bot_username", me.username);
 	const runRetention = () => {
 		try {
-			const { rawUpdates } = applyRetention(db, config.retention);
+			const rawUpdates = applyRetention(db, config.retention);
 			if (rawUpdates > 0) log.info("daemon", "retention_applied", { raw_updates: rawUpdates });
 		} catch (e: unknown) {
 			log.warn("daemon", "retention_failed", { category: errorCategory(e) });

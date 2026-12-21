@@ -46,7 +46,6 @@ const labels = {
 	provider_timeout_ms: "服务商每次请求超时（毫秒）",
 	provider_retries: "服务商额外重试次数",
 	raw_update_retention_days: "原始更新保留（天）",
-	message_event_retention_days: "消息事件保留（天）",
 	send: "允许发送消息",
 	search: "启用 TinyFish 搜索",
 	codemode: "启用 Pi Code Mode",

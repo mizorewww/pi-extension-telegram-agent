@@ -61,103 +61,12 @@ CREATE INDEX IF NOT EXISTS idx_messages_chat_reply_to
 CREATE INDEX IF NOT EXISTS idx_messages_chat_date
  ON messages(chat_id, date, message_id);
 
-CREATE TABLE IF NOT EXISTS message_revisions (
-	chat_id INTEGER NOT NULL,
-	message_id INTEGER NOT NULL,
-	edit_date INTEGER NOT NULL,
-	text TEXT,
-	caption TEXT,
-	entities TEXT,
-	rich_message TEXT,
-	PRIMARY KEY (chat_id, message_id, edit_date)
-);
-
--- Append-only provider-facing Telegram event log. `messages` remains the latest UI/read
--- projection; this table is the monotonic ingestion source for agent cursors.
-CREATE TABLE IF NOT EXISTS message_events (
-	ingest_seq INTEGER PRIMARY KEY AUTOINCREMENT,
-	event_key TEXT NOT NULL UNIQUE,
-	chat_id INTEGER NOT NULL,
-	message_id INTEGER NOT NULL,
-	revision INTEGER NOT NULL,
-	kind TEXT NOT NULL, -- message | edit | metadata | media_update | note
-	event_date INTEGER NOT NULL,
-	payload_json TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_message_events_chat_seq ON message_events(chat_id, ingest_seq);
-CREATE INDEX IF NOT EXISTS idx_message_events_message_seq ON message_events(chat_id, message_id, ingest_seq);
-DROP INDEX IF EXISTS idx_message_events_date;
-CREATE INDEX IF NOT EXISTS idx_message_events_date_seq ON message_events(event_date, ingest_seq);
-
-CREATE TRIGGER IF NOT EXISTS trg_messages_event_insert
-AFTER INSERT ON messages
-BEGIN
-	INSERT OR IGNORE INTO message_events
-		(event_key, chat_id, message_id, revision, kind, event_date, payload_json)
-	VALUES (
-		'message:' || NEW.chat_id || ':' || NEW.message_id,
-		NEW.chat_id, NEW.message_id, 0, 'message', NEW.date,
-		json_object(
-			'chat_id', NEW.chat_id, 'message_id', NEW.message_id, 'date', NEW.date,
-			'thread_id', NEW.thread_id, 'sender_id', NEW.sender_id,
-			'display_name', NEW.display_name, 'username', NEW.username,
-			'sender_tag', NEW.sender_tag, 'sender_chat', NEW.sender_chat,
-			'is_bot', NEW.is_bot, 'text', NEW.text,
-			'caption', NEW.caption, 'entities', NEW.entities, 'rich_message', NEW.rich_message,
-			'reply_to_message_id', NEW.reply_to_message_id,
-			'reply_to_sender_id', NEW.reply_to_sender_id, 'reply_snapshot', NEW.reply_snapshot, 'quote', NEW.quote,
-			'forward_origin', NEW.forward_origin, 'edit_date', NEW.edit_date, 'media', NEW.media
-		)
-	);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_messages_event_edit
-AFTER UPDATE OF text, caption, entities, rich_message, edit_date ON messages
-WHEN NEW.edit_date IS NOT NULL AND NEW.edit_date IS NOT OLD.edit_date
-BEGIN
-	INSERT OR IGNORE INTO message_events
-		(event_key, chat_id, message_id, revision, kind, event_date, payload_json)
-	VALUES (
-		'edit:' || NEW.chat_id || ':' || NEW.message_id || ':' || NEW.edit_date,
-		NEW.chat_id, NEW.message_id, NEW.edit_date, 'edit', NEW.edit_date,
-		json_object(
-			'chat_id', NEW.chat_id, 'message_id', NEW.message_id, 'date', NEW.date,
-			'thread_id', NEW.thread_id, 'sender_id', NEW.sender_id,
-			'display_name', NEW.display_name, 'username', NEW.username,
-			'sender_tag', NEW.sender_tag, 'sender_chat', NEW.sender_chat,
-			'is_bot', NEW.is_bot, 'text', NEW.text,
-			'caption', NEW.caption, 'entities', NEW.entities, 'rich_message', NEW.rich_message,
-			'reply_to_message_id', NEW.reply_to_message_id,
-			'reply_to_sender_id', NEW.reply_to_sender_id, 'reply_snapshot', NEW.reply_snapshot, 'quote', NEW.quote,
-			'forward_origin', NEW.forward_origin, 'edit_date', NEW.edit_date, 'media', NEW.media
-		)
-	);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_messages_event_metadata
-AFTER UPDATE OF reply_to_sender_id, reply_snapshot ON messages
-WHEN (OLD.reply_to_sender_id IS NULL AND NEW.reply_to_sender_id IS NOT NULL)
-  OR (OLD.reply_snapshot IS NULL AND NEW.reply_snapshot IS NOT NULL)
-BEGIN
-	INSERT OR IGNORE INTO message_events
-		(event_key, chat_id, message_id, revision, kind, event_date, payload_json)
-	VALUES (
-		'metadata:' || NEW.chat_id || ':' || NEW.message_id ||
-			CASE WHEN OLD.reply_snapshot IS NULL AND NEW.reply_snapshot IS NOT NULL THEN ':reply-content' ELSE ':reply-sender' END,
-		NEW.chat_id, NEW.message_id, 1, 'metadata', CAST(strftime('%s','now') AS INTEGER),
-		json_object(
-			'chat_id', NEW.chat_id, 'message_id', NEW.message_id, 'date', NEW.date,
-			'thread_id', NEW.thread_id, 'sender_id', NEW.sender_id,
-			'display_name', NEW.display_name, 'username', NEW.username,
-			'sender_tag', NEW.sender_tag, 'sender_chat', NEW.sender_chat,
-			'is_bot', NEW.is_bot, 'text', NEW.text,
-			'caption', NEW.caption, 'entities', NEW.entities, 'rich_message', NEW.rich_message,
-			'reply_to_message_id', NEW.reply_to_message_id,
-			'reply_to_sender_id', NEW.reply_to_sender_id, 'reply_snapshot', NEW.reply_snapshot, 'quote', NEW.quote,
-			'forward_origin', NEW.forward_origin, 'edit_date', NEW.edit_date, 'media', NEW.media
-		)
-	);
-END;
+-- Write-only history with no reader: dropped in v1.5.
+DROP TRIGGER IF EXISTS trg_messages_event_insert;
+DROP TRIGGER IF EXISTS trg_messages_event_edit;
+DROP TRIGGER IF EXISTS trg_messages_event_metadata;
+DROP TABLE IF EXISTS message_events;
+DROP TABLE IF EXISTS message_revisions;
 
 CREATE TABLE IF NOT EXISTS media (
 	file_unique_id TEXT PRIMARY KEY,
@@ -191,6 +100,7 @@ CREATE TABLE IF NOT EXISTS daemon_state (
 	key TEXT PRIMARY KEY,
 	value TEXT NOT NULL
 );
+DELETE FROM daemon_state WHERE key = 'message_events_backfill_max_seq';
 
 -- Substring index over message text for tg_messages (trigram: CJK needs no word breaks; queries of
 -- 3+ characters). External content: the rows live in messages and these triggers keep it in sync.

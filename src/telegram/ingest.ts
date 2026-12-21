@@ -4,12 +4,11 @@ import { type Database, transaction } from "../db/db.ts";
 type Kind = "inserted" | "edited" | "duplicate" | "ignored";
 export type IngestResult = { kind: Kind; chatId?: number; messageId?: number };
 const OTHER = ["animation", "video", "video_note", "document", "voice", "audio"] as const;
-const [COLS, UPD, MEDIA_SQL, REV_SQL, PREV_SQL, BACKFILL_SQL, SHORT_SQL, RAW_SQL] = [
+const [COLS, UPD, MEDIA_SQL, PREV_SQL, BACKFILL_SQL, SHORT_SQL, RAW_SQL] = [
 	"chat_id,message_id,date,thread_id,sender_id,display_name,username,sender_tag,sender_chat,is_bot,text,caption,entities,rich_message,reply_to_message_id,reply_to_sender_id,reply_snapshot,quote,forward_origin,edit_date,media",
 	"UPDATE messages SET text=:text,caption=:caption,entities=:entities,rich_message=:rich_message,reply_to_sender_id=COALESCE(:reply_to_sender_id,reply_to_sender_id),reply_snapshot=COALESCE(reply_snapshot,:reply_snapshot),edit_date=:edit_date WHERE chat_id=:chat_id AND message_id=:message_id",
 	"INSERT INTO media (file_unique_id,kind,mime,sticker_set,sticker_emoji) VALUES (?,?,?,?,?) ON CONFLICT(file_unique_id) DO UPDATE SET mime=COALESCE(excluded.mime,media.mime),sticker_set=COALESCE(excluded.sticker_set,media.sticker_set),sticker_emoji=COALESCE(excluded.sticker_emoji,media.sticker_emoji)",
-	"INSERT OR IGNORE INTO message_revisions (chat_id,message_id,edit_date,text,caption,entities,rich_message) VALUES (:chat_id,:message_id,:edit_date,:text,:caption,:entities,:rich_message)",
-	"SELECT text,caption,entities,rich_message,date,edit_date FROM messages WHERE chat_id=? AND message_id=?",
+	"SELECT text,caption,entities,rich_message,edit_date FROM messages WHERE chat_id=? AND message_id=?",
 	"UPDATE messages SET reply_snapshot=:reply_snapshot WHERE chat_id=:chat_id AND message_id=:message_id AND reply_snapshot IS NULL",
 	"UPDATE media SET short_id='s'||rowid WHERE file_unique_id=? AND short_id IS NULL",
 	"INSERT OR IGNORE INTO raw_updates VALUES (?,?,?)",
@@ -331,7 +330,6 @@ function persist(db: Database, msg: any, edited = false, ordered = false): { res
 		const same = row.edit_date === ex.edit_date && (!ordered || unchanged);
 		if (ex.edit_date != null && row.edit_date != null && (row.edit_date < ex.edit_date || same))
 			return { res: { kind: "duplicate", ...id }, row };
-		runNamed(db, REV_SQL, { ...ex, chat_id: chat.id, message_id, edit_date: ex.edit_date ?? ex.date }, true);
 		runNamed(db, UPD, row, true);
 		return { res: { kind: "edited", ...id }, row };
 	}

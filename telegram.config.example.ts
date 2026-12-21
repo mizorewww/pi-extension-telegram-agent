@@ -76,9 +76,8 @@ export default {
 		concurrency: 2, // parallel vision calls or downloads / frame extractions
 	},
 
-	// ===== Retention in days =====
-	raw_update_retention_days: 30, // raw Telegram updates
-	message_event_retention_days: 365, // message events
+	// ===== Retention =====
+	raw_update_retention_days: 30, // days of raw Telegram updates
 
 	// Numeric Telegram user ids allowed to use /model, /new, /compact, /task cancel and /box.
 	// Empty denies those commands to everyone.
