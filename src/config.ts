@@ -70,7 +70,7 @@ export const configSchema = s.obj({
 	cooldown_ms: s.opt(s.num({ minimum: 0 })),
 	provider_timeout_ms: s.opt(s.num({ minimum: 1000, maximum: 3_600_000 })),
 	provider_retries: range(0, 5),
-	decider: s.opt(s.obj({ model: ref, threshold: s.opt(s.num({ minimum: 0, maximum: 1 })), examples_path: optText })),
+	decider: s.opt(s.obj({ model: ref, threshold: s.opt(s.num({ minimum: 0, maximum: 1 })) })),
 	semantic: s.opt(s.obj({ model: ref, dimensions: range(64, 4096), query_prefix: s.opt(s.str()) })),
 	tools: s.opt(s.obj({ send: flag, search: flag, codemode: flag, sandbox: flag, tasks: flag })),
 	sticker_sets: s.opt(s.arr(text)),
@@ -187,8 +187,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		errors.push("[config] timezone: must be a valid IANA time zone (e.g. Asia/Singapore or UTC)");
 	const personaPath = resolvePath(configDir, raw.persona_path);
 	if (!isFile(personaPath)) errors.push("[config] persona_path: persona must be a readable file");
-	const examplesPath = raw.decider?.examples_path ? resolvePath(configDir, raw.decider.examples_path) : null;
-	if (examplesPath && !isFile(examplesPath)) errors.push("[config] decider.examples_path: must be a readable file");
 	if (raw.semantic && !raw.tools?.codemode) errors.push("[config] semantic: needs tools.codemode (tg_messages)");
 	if (raw.tools?.sandbox && !raw.sandbox) errors.push("[config] tools.sandbox: needs sandbox configuration");
 	if (raw.tools?.tasks && (!raw.tools.sandbox || !raw.tasks))
@@ -264,7 +262,7 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 			token: env[raw.token_env] ?? "",
 			personaPath,
 			cooldownMs: raw.cooldown_ms,
-			decider: d ? { ...splitRef(d.model), threshold: d.threshold ?? DEFAULT_DECIDER_THRESHOLD, examplesPath } : null,
+			decider: d ? { ...splitRef(d.model), threshold: d.threshold ?? DEFAULT_DECIDER_THRESHOLD } : null,
 			provider,
 			model,
 			reasoningEffort: raw.reasoning_effort,

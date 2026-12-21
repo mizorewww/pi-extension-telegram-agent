@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import type { ClassifierBoolQuestion, ImageContent } from "@earendil-works/pi-ai";
 import type { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PreparedMediaImage } from "../media/vision.ts";
@@ -24,7 +23,7 @@ export type Decider = { readonly seesImages: boolean; decide(slice: DeciderSlice
 
 export function createDecider(
 	runtime: Pick<ModelRuntime, "getModelOfType" | "hasConfiguredAuth" | "classify">,
-	config: { provider: string; model: string; examplesPath: string | null },
+	config: { provider: string; model: string },
 	name: string,
 ): Decider {
 	const model = runtime.getModelOfType("classifier", config.provider, config.model);
@@ -33,14 +32,9 @@ export function createDecider(
 		throw new PiModelConfigurationError("unauthenticated_provider", config.provider, config.model, "decider");
 	const seesImages = model.input.includes("image");
 	const fill = (s: string) => s.replaceAll("{name}", name);
-	const examples = config.examplesPath ? readFileSync(config.examplesPath, "utf8").trim() : "";
 	const reply: ClassifierBoolQuestion = {
 		type: "bool",
-		instructions: fill(
-			[INSTRUCTIONS, seesImages ? MEDIA_NOTE : "", examples ? `下面是判断示例：\n\n${examples}` : ""]
-				.filter(Boolean)
-				.join("\n\n"),
-		),
+		instructions: fill(seesImages ? `${INSTRUCTIONS}\n\n${MEDIA_NOTE}` : INSTRUCTIONS),
 		criteria: { true: fill(CRITERIA.true), false: fill(CRITERIA.false) },
 	};
 	return {

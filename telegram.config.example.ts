@@ -22,7 +22,6 @@ export default {
 	// Mentions, replies and the name from a human always get a reply. Every other message (other
 	// bots included) is judged by a Pi classifier model; without a decider every human message gets a turn.
 	// Classifiers with image input (e.g. openrouter/google/gemini-decision-1) also inspect recent media.
-	// examples_path is an optional markdown file of labelled examples (kept out of git; see README).
 	// decider: { model: "openrouter/google/gemini-decision-1", threshold: 0.18 },
 
 	// ===== Semantic archive recall (needs tools.codemode and Pi auth for the provider) =====
