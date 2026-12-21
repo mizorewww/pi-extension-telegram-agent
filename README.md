@@ -43,7 +43,7 @@ Pi Telegram Agent 把带有人设的 AI 成员接入单个 Telegram 群，一次
 | 定时提醒 | `cron` 管理相对时长、ISO 时间单次提醒或 5 段 cron 周期提醒，跨重启与 `/new` 保留 |
 | 沙箱与后台任务 | rootless Docker 沙箱提供 Pi 原生 `read`、`write`、`edit`、`bash`（及可选 `codemode`），空闲时每周一 05:00（按服务时区）自动重置，也可由模型调用 `sh_reset` 清空。耗时调研交给基于 `AGENTS.md` 的 `task` 子会话（通过 `report` 汇报进展、追问或结果），耗时脚本交给不消耗模型 token 的 `job` 在后台可恢复执行 |
 
-普通群消息和编辑按 Telegram 的 `update_id` 在单一 Pi Durable 运行时中去重，不再重放 `message_events` 事件流；控制命令和按钮回调不进入模型上下文。生成期间到达的需回复消息通过 `whenBusy: "steer"` 介入当前轮次。Pi Durable 负责会话、持久化、去重、介入、压缩、工具与后台任务恢复；Telegram 适配层负责归档、编辑记录、媒体下载与缓存、轮询交接、路由、公开发送与管理命令。上下文压缩始终使用当前聊天模型，复用同一 prompt cache。
+普通群消息和编辑按 Telegram 的 `update_id` 在单一 Pi Durable 运行时中去重，不再重放 `message_events` 事件流；控制命令和按钮回调不进入模型上下文。生成期间到达的需回复消息通过 `whenBusy: "steer"` 介入当前轮次。Pi Durable 负责会话、持久化、去重、介入、压缩、工具与后台任务恢复；Telegram 适配层负责归档、编辑记录、媒体下载与缓存、轮询交接、路由、公开发送与管理命令。上下文压缩始终使用当前聊天模型。
 
 ## 使用与维护
 

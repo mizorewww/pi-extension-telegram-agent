@@ -21,8 +21,13 @@ export function guardModels(models: Models, getOptions: () => GuardModelsOptions
 	};
 	const streamSimple: Models["streamSimple"] = (model, context, options) =>
 		models.streamSimple(model, context, { ...options, signal: withTimeout(options?.signal, getOptions().timeoutMs) });
+	// Pi calls completeSimple only to summarize. The clamped window sets when compaction triggers; the summary
+	// itself must fit output into the real window, or a full context leaves it no room to answer.
 	const completeSimple: Models["completeSimple"] = (model, context, options) =>
-		models.completeSimple(model, context, { ...options, signal: withTimeout(options?.signal, getOptions().timeoutMs) });
+		models.completeSimple(models.getModel(model.provider, model.id) ?? model, context, {
+			...options,
+			signal: withTimeout(options?.signal, getOptions().timeoutMs),
+		});
 	return new Proxy(models, {
 		get(target, property) {
 			if (property === "getModel") return getModel;

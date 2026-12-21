@@ -1,6 +1,7 @@
 # Unreleased
 
-- **Breaking**：删除 `compaction_model`。上下文压缩始终使用当前聊天模型，复用同一 prompt cache，不再引入第二个可能单独下线的模型依赖。升级前从 `telegram.config.ts` 删掉 `compaction_model` 一行，否则启动报 `unknown field`。
+- **Breaking**：删除 `compaction_model`。上下文压缩始终使用当前聊天模型，不再引入第二个可能单独下线的模型依赖。升级前从 `telegram.config.ts` 删掉 `compaction_model` 一行，否则启动报 `unknown field`。
+- 修复上下文接近压缩阈值时摘要请求被截断（`Summarization hit the token limit`）的问题：压缩阈值对应的窗口上限只决定何时触发压缩，摘要调用改按模型真实窗口预留输出空间。
 
 # v1.4.1
 
