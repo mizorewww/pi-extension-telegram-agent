@@ -13,7 +13,7 @@ export const MIN_COMPACTION_RESERVE = DEFAULT_COMPACTION_POLICY.reserveTokens;
 export const DEFAULT_BOX_IMAGE = "tg-box:5";
 export const DEFAULT_SEMANTIC_DIMENSIONS = 768;
 export const CONFIG_DEFAULTS = {
-	context_window: 65_536,
+	compaction_threshold: 32_768,
 	reasoning_effort: "off",
 	cache_retention: "short",
 	compaction_keep_recent: DEFAULT_COMPACTION_POLICY.keepRecentTokens,
@@ -74,7 +74,6 @@ export const configSchema = s.obj({
 	semantic: s.opt(s.obj({ model: ref, dimensions: range(64, 4096), query_prefix: s.opt(s.str()) })),
 	tools: s.opt(s.obj({ send: flag, search: flag, codemode: flag, sandbox: flag, tasks: flag })),
 	sticker_sets: s.opt(s.arr(text)),
-	context_window: range(MIN_COMPACTION_RESERVE * 2, 10_000_000),
 	media: s.opt(
 		s.obj({
 			mode: s.opt(s.oneOf(["off", "hybrid"])),
@@ -219,12 +218,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		errors.push(`[config] provider "${provider}" has no model; select both in config or Pi /model`);
 	const groupPeerId = normalizePeerId(raw.group_peer_id);
 	if (!Number.isFinite(groupPeerId)) errors.push("[config] group_peer_id: required (bare positive peer id)");
-	const maxThreshold = raw.context_window - MIN_COMPACTION_RESERVE;
-	const compactionThreshold = raw.compaction_threshold ?? Math.floor(raw.context_window / 2);
-	if (compactionThreshold > maxThreshold)
-		errors.push(
-			`[config] compaction_threshold ${compactionThreshold}: effective trigger is capped at ${maxThreshold} (context_window ${raw.context_window} minus ${MIN_COMPACTION_RESERVE} reserve); use a value <= ${maxThreshold}`,
-		);
 	const tinyfishApiKey = env.tiny_fish_api_key ?? "";
 	if (!idOnly && !tinyfishApiKey && raw.tools?.search === true)
 		errors.push('[config] tools.search: needs "tiny_fish_api_key" in .env');
@@ -275,7 +268,7 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 			provider,
 			model,
 			reasoningEffort: raw.reasoning_effort,
-			compactionThreshold,
+			compactionThreshold: raw.compaction_threshold,
 			compactionKeepRecent: raw.compaction_keep_recent,
 			cacheRetention: raw.cache_retention,
 			providerTimeoutMs: raw.provider_timeout_ms,
@@ -291,7 +284,6 @@ export function loadConfig(rootDir = configDirectory(), options: LoadConfigOptio
 		},
 		semantic,
 		tinyfishApiKey,
-		contextWindow: raw.context_window,
 		media: {
 			mode: mediaMode,
 			maxPerTurn: raw.media?.max_per_turn ?? 2,

@@ -101,7 +101,6 @@ export class BotRuntime {
 		return this.models;
 	}
 	async init(): Promise<void> {
-		if (this.win(true) <= RESERVE) throw new Error("main model context window must exceed 16384 tokens");
 		await this.workBox?.ensure();
 		if (this.config.media.maxPerTurn > 0) this.vision.warnIfNoVideoTranscoder();
 		const b = this.bot;
@@ -145,7 +144,7 @@ export class BotRuntime {
 			guardModels(this.models, () => ({
 				timeoutMs: b.providerTimeoutMs,
 				mainModel: { provider: b.provider, id: b.model },
-				contextWindow: this.win(true),
+				contextWindow: this.win(),
 			}));
 		const settings = (): pi.HarnessSettings => ({
 			stream: { cacheRetention: b.cacheRetention, timeoutMs: b.providerTimeoutMs, maxRetries: 0 },
@@ -205,10 +204,10 @@ export class BotRuntime {
 		send();
 		this.typingId = setInterval(send, 4_000).unref();
 	}
-	private win(cap = false) {
-		const m = this.models.getModel(this.bot.provider, this.bot.model);
-		const w = Math.min(m?.contextWindow ?? this.config.contextWindow, this.config.contextWindow);
-		return cap ? Math.min(w, this.bot.compactionThreshold + RESERVE) : w;
+	// Pi compacts at window - reserve, so this window makes it compact at compaction_threshold.
+	private win() {
+		const limit = this.bot.compactionThreshold + RESERVE;
+		return Math.min(this.models.getModel(this.bot.provider, this.bot.model)?.contextWindow ?? limit, limit);
 	}
 	private live = (ctx: Context = bg) => this.harness.snapshot(pi.LiveDoc, this.conversation.id, ctx);
 	async state(ctx: Context = bg): Promise<{ epoch: number; release: string }> {

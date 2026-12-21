@@ -39,7 +39,6 @@ const labels = {
 	timezone: "时区（IANA，例如 Asia/Singapore 或 UTC）",
 	reasoning_effort: "思考强度",
 	cache_retention: "提示缓存保留（none/short/long）",
-	context_window: "上下文窗口（token）",
 	compaction_threshold: "自动压缩触发值（token）",
 	compaction_keep_recent: "压缩后保留近期内容（token）",
 	cooldown_ms: "接话后再次判断的冷却（毫秒）",
@@ -461,10 +460,7 @@ async function main() {
 	} else delete config.tasks;
 
 	step(6, "高级参数");
-	print(
-		"Pi 压缩固定预留 " + MIN_COMPACTION_RESERVE + " token；compaction_threshold 不得超过 context_window 减去该预留。",
-	);
-	defaults.compaction_threshold = Math.floor((config.context_window ?? defaults.context_window) / 2);
+	print("上下文超过 compaction_threshold 即压缩；模型窗口减去 Pi 固定预留 " + MIN_COMPACTION_RESERVE + " token 更小时提前压缩。");
 	await advanced(
 		"全局参数",
 		config,

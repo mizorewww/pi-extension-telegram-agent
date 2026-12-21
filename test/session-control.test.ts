@@ -47,7 +47,6 @@ function fixture() {
 	decider: {
 		model: "openrouter/fixture-decider", // nested model must remain untouched
 	},
-	context_window: 65536,
 	media: { mode: "off" },
 	telegram_admins: [42],
 };\n`,

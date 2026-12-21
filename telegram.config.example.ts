@@ -45,10 +45,8 @@ export default {
 
 	// ===== Context (every field has a default; shown for visibility) =====
 
-	// Most context the main model uses (also clamps the Pi catalog value).
-	context_window: 65_536,
-	// Summarize once the context passes this many tokens. Defaults to half of context_window
-	// and may be at most context_window - 16_384.
+	// Summarize once the context passes this many tokens (sooner if the model's window minus the
+	// 16_384-token reserve is smaller). This is also the most context a request carries.
 	compaction_threshold: 32_768,
 	// Recent tokens kept verbatim after a summary (about 1-2 turns at 20K).
 	compaction_keep_recent: 20_000,
