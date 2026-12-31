@@ -257,7 +257,7 @@ const reportTool = defineTool({
 	description:
 		"Report task progress, a question for the requester, or final results. Include generated file paths. need_input and done end this run.",
 	parameters: obj({
-		kind: oneOf(["progress", "need_input", "done"]),
+		kind: { ...oneOf(["progress", "need_input", "done"]), type: "string" },
 		text: str({ minLength: 1, maxLength: 16000 }),
 	}),
 	callers: ["model"],

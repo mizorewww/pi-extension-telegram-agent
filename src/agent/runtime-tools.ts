@@ -209,8 +209,8 @@ export async function buildTools(
 					description:
 						"管理后台 Pi 子会话。start 开始耗时调研并立即 send 告知发起人；message 转交补充；cancel 停止；status 查看。任务看不到群聊，brief 必须自包含。报告以 [task tN …] 回来，需要你回复发起人。",
 					parameters: s.obj({
-						action: s.oneOf(["start", "message", "cancel", "status"]),
-						workflow: s.opt(workflows.length ? s.oneOf(workflows) : s.str()),
+						action: { ...s.oneOf(["start", "message", "cancel", "status"]), type: "string" },
+						workflow: s.opt(workflows.length ? { ...s.oneOf(workflows), type: "string" } : s.str()),
 						title: s.opt(s.str({ minLength: 1, maxLength: 80 })),
 						brief: s.opt(s.str({ minLength: 1, maxLength: 8000 })),
 						task_id: s.opt(s.str()),

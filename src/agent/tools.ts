@@ -10,9 +10,9 @@ const BASE_PARAMS = {
 	after_id: opt(int()),
 	sender: opt(union([int(), str({ minLength: 1 })])),
 	reply_to: opt(int()),
-	has_media: opt(oneOf(["photo", "video", "sticker", "document", "any"])),
+	has_media: opt({ ...oneOf(["photo", "video", "sticker", "document", "any"]), type: "string" }),
 	text_contains: opt(str({ minLength: 1 })),
-	order: opt(oneOf(["desc", "asc", "relevance"])),
+	order: opt({ ...oneOf(["desc", "asc", "relevance"]), type: "string" }),
 	limit: opt(int({ minimum: 1, maximum: 2000, default: 100 })),
 } as const;
 const PARAMETERS = obj(BASE_PARAMS);

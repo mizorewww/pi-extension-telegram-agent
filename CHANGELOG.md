@@ -1,3 +1,7 @@
+# Unreleased
+
+- 修复字符串枚举工具参数（`oneOf`）生成的 JSON Schema 缺少 `type: "string"`，被 Kimi（Moonshot）服务端拒绝（400 `type is not defined`）而导致 bot 无法回复的问题；覆盖 `send`、`tg_messages`、`task` 与子任务 `report` 的参数 schema。
+
 # v1.5.0
 
 删掉一批没人用或重复的机制，并修复压缩模型下线后 bot 停止回复的故障。

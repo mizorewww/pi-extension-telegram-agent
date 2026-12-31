@@ -85,7 +85,10 @@ const sendSchema = s.obj({
 	reply_to: s.opt(s.int()),
 	reaction: s.opt(s.str({ maxLength: 16 })),
 	files: s.opt(
-		s.arr(s.obj({ path: s.str(), as: s.opt(s.oneOf(["auto", "photo", "document"])) }), { minItems: 1, maxItems: 10 }),
+		s.arr(s.obj({ path: s.str(), as: s.opt({ ...s.oneOf(["auto", "photo", "document"]), type: "string" }) }), {
+			minItems: 1,
+			maxItems: 10,
+		}),
 	),
 });
 
